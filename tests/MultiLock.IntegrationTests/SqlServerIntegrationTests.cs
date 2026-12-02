@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -12,7 +13,9 @@ namespace MultiLock.IntegrationTests;
 [Collection("SqlServer")]
 public class SqlServerIntegrationTests : IAsyncLifetime
 {
-    private const string connectionString = "Server=tcp:localhost,1433;Database=leaderelection;User Id=sa;Password=LeaderElection123!;TrustServerCertificate=True;Encrypt=False;";
+    private static readonly string connectionString =
+        Environment.GetEnvironmentVariable("MULTILOCK_SQLSERVER_CONNECTION")
+        ?? "Server=tcp:localhost,1433;Database=leaderelection;User Id=sa;Password=LeaderElection123!;TrustServerCertificate=True;Encrypt=False;";
     private IHost? host1;
     private IHost? host2;
     private readonly ILogger<SqlServerLeaderElectionProvider> logger;
@@ -191,6 +194,118 @@ public class SqlServerIntegrationTests : IAsyncLifetime
 
         // Cleanup
         await provider2.ReleaseLeadershipAsync("test-group", "participant-2");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_AfterLockTimeoutExpires_ShouldAllowTakeover()
+    {
+        // Arrange
+        string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+        SqlServerLeaderElectionOptions options = CreateOptions(tableName);
+
+        try
+        {
+            using var provider1 = new SqlServerLeaderElectionProvider(Options.Create(options), logger);
+            using var provider2 = new SqlServerLeaderElectionProvider(Options.Create(options), logger);
+            var metadata = new Dictionary<string, string>();
+            TimeSpan lockTimeout = TimeSpan.FromSeconds(3);
+
+            bool acquired1 = await provider1.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, lockTimeout);
+            bool acquiredBeforeExpiry = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
+
+            // Act - wait until participant-1's heartbeat is older than the lock timeout
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            bool acquiredAfterExpiry = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
+
+            // Assert
+            acquired1.ShouldBeTrue();
+            acquiredBeforeExpiry.ShouldBeFalse();
+            acquiredAfterExpiry.ShouldBeTrue();
+            (await provider2.IsLeaderAsync("test-group", "participant-2")).ShouldBeTrue();
+            (await provider1.UpdateHeartbeatAsync("test-group", "participant-1", metadata)).ShouldBeFalse();
+        }
+        finally
+        {
+            await DropTableAsync(tableName);
+        }
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_BeforeLockTimeoutExpires_ShouldPreventTakeover()
+    {
+        // Arrange
+        string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+        SqlServerLeaderElectionOptions options = CreateOptions(tableName);
+
+        try
+        {
+            using var provider1 = new SqlServerLeaderElectionProvider(Options.Create(options), logger);
+            using var provider2 = new SqlServerLeaderElectionProvider(Options.Create(options), logger);
+            var metadata = new Dictionary<string, string>();
+            TimeSpan lockTimeout = TimeSpan.FromSeconds(4);
+
+            bool acquired1 = await provider1.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, lockTimeout);
+
+            // Act - keep the heartbeat fresh for longer than the lock timeout
+            for (int i = 0; i < 3; i++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2));
+                (await provider1.UpdateHeartbeatAsync("test-group", "participant-1", metadata)).ShouldBeTrue();
+            }
+
+            bool acquired2 = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
+
+            // Assert
+            acquired1.ShouldBeTrue();
+            acquired2.ShouldBeFalse();
+            (await provider1.IsLeaderAsync("test-group", "participant-1")).ShouldBeTrue();
+        }
+        finally
+        {
+            await DropTableAsync(tableName);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentInitialization_OfNewTable_ShouldNotFail()
+    {
+        // Several instances starting at once against a missing table must not fail while
+        // creating the table and index. Each instance is a separate provider, so the in-process
+        // initialization lock does not serialize them. Each instance uses its own election group,
+        // so this test checks only table creation.
+        const int iterations = 5;
+        const int instanceCount = 8;
+
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+            SqlServerLeaderElectionOptions options = CreateOptions(tableName);
+
+            var providers = Enumerable.Range(0, instanceCount)
+                .Select(_ => new SqlServerLeaderElectionProvider(Options.Create(options), logger))
+                .ToList();
+
+            try
+            {
+                // Act
+                bool[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
+                    provider.TryAcquireLeadershipAsync(
+                        $"test-group-{i}",
+                        $"participant-{i}",
+                        new Dictionary<string, string>(),
+                        TimeSpan.FromMinutes(5)))));
+
+                // Assert
+                results.ShouldAllBe(r => r);
+            }
+            finally
+            {
+                foreach (SqlServerLeaderElectionProvider provider in providers)
+                    provider.Dispose();
+
+                await DropTableAsync(tableName);
+            }
+        }
     }
 
     [Fact]
@@ -408,6 +523,31 @@ public class SqlServerIntegrationTests : IAsyncLifetime
                 });
             })
             .Build();
+    }
+
+    private static SqlServerLeaderElectionOptions CreateOptions(string tableName) => new()
+    {
+        ConnectionString = connectionString,
+        TableName = tableName,
+        SchemaName = "dbo",
+        AutoCreateTable = true,
+        CommandTimeoutSeconds = 30
+    };
+
+    private static async Task DropTableAsync(string tableName)
+    {
+        try
+        {
+            await using var connection = new SqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using SqlCommand command = connection.CreateCommand();
+            command.CommandText = $"IF OBJECT_ID(N'[dbo].[{tableName}]', N'U') IS NOT NULL DROP TABLE [dbo].[{tableName}]";
+            await command.ExecuteNonQueryAsync();
+        }
+        catch
+        {
+            // Best-effort cleanup — don't fail the test on teardown errors.
+        }
     }
 
     private async Task<bool> IsSqlServerAvailableAsync()

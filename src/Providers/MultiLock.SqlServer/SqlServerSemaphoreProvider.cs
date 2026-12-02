@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Data;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -54,9 +55,7 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
             await using var connection = new SqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
-            DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
             // ReadCommitted is sufficient because sp_getapplock below provides an exclusive
             // per-semaphore serialisation point. SERIALIZABLE + range locks on an empty table
@@ -70,6 +69,10 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                 // transaction lifetime. sp_getapplock serialises all concurrent callers without
                 // requiring any existing rows (unlike UPDLOCK/HOLDLOCK on an empty range).
                 // Return values: 0 = granted, 1 = granted after waiting; < 0 = error/timeout.
+                // After the lock is granted, read the database clock once. The cleanup, renew and
+                // insert below all use this value, so that holders whose clocks differ agree on
+                // when a slot has expired, and a caller that waited for the lock does not write a
+                // timestamp from before the wait.
                 const string appLockSql = @"
                     DECLARE @result INT;
                     EXEC @result = sp_getapplock
@@ -78,26 +81,30 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                         @LockOwner   = 'Transaction',
                         @LockTimeout = @TimeoutMs;
                     IF @result < 0
-                        THROW 50001, 'sp_getapplock failed to acquire exclusive lock', 1;";
+                        THROW 50001, 'sp_getapplock failed to acquire exclusive lock', 1;
+                    SELECT TODATETIMEOFFSET(SYSUTCDATETIME(), 0);";
 
+                DateTimeOffset now;
                 await using (var lockCommand = new SqlCommand(appLockSql, connection, transaction))
                 {
                     lockCommand.CommandTimeout = options.CommandTimeoutSeconds;
                     lockCommand.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
                     lockCommand.Parameters.AddWithValue("@TimeoutMs", options.CommandTimeoutSeconds * 1000);
-                    await lockCommand.ExecuteNonQueryAsync(cancellationToken);
+                    now = (DateTimeOffset)(await lockCommand.ExecuteScalarAsync(cancellationToken))!;
                 }
 
                 // Clean up expired holders
                 string cleanupSql = $@"
                     DELETE FROM [{options.SchemaName}].[{options.TableName}]
-                    WHERE SemaphoreName = @SemaphoreName AND LastHeartbeat < @ExpiryTime";
+                    WHERE SemaphoreName = @SemaphoreName
+                      AND LastHeartbeat < DATEADD(millisecond, -@SlotTimeoutMs, @Now)";
 
                 await using (var cleanupCommand = new SqlCommand(cleanupSql, connection, transaction))
                 {
                     cleanupCommand.CommandTimeout = options.CommandTimeoutSeconds;
                     cleanupCommand.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
-                    cleanupCommand.Parameters.AddWithValue("@ExpiryTime", expiryTime);
+                    cleanupCommand.Parameters.Add("@SlotTimeoutMs", SqlDbType.Int).Value = ToMilliseconds(slotTimeout);
+                    cleanupCommand.Parameters.Add("@Now", SqlDbType.DateTimeOffset).Value = now;
                     await cleanupCommand.ExecuteNonQueryAsync(cancellationToken);
                 }
 
@@ -124,7 +131,7 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                         renewCommand.CommandTimeout = options.CommandTimeoutSeconds;
                         renewCommand.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
                         renewCommand.Parameters.AddWithValue("@HolderId", holderId);
-                        renewCommand.Parameters.AddWithValue("@Now", now);
+                        renewCommand.Parameters.Add("@Now", SqlDbType.DateTimeOffset).Value = now;
                         renewCommand.Parameters.AddWithValue("@Metadata", metadataJson);
                         await renewCommand.ExecuteNonQueryAsync(cancellationToken);
 
@@ -167,7 +174,7 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                     insertCommand.CommandTimeout = options.CommandTimeoutSeconds;
                     insertCommand.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
                     insertCommand.Parameters.AddWithValue("@HolderId", holderId);
-                    insertCommand.Parameters.AddWithValue("@Now", now);
+                    insertCommand.Parameters.Add("@Now", SqlDbType.DateTimeOffset).Value = now;
                     insertCommand.Parameters.AddWithValue("@Metadata", metadataJson);
                     await insertCommand.ExecuteNonQueryAsync(cancellationToken);
                 }
@@ -255,19 +262,17 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
             await using var connection = new SqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
 
             string sql = $@"
                 UPDATE [{options.SchemaName}].[{options.TableName}]
-                SET LastHeartbeat = @Now, Metadata = @Metadata
+                SET LastHeartbeat = TODATETIMEOFFSET(SYSUTCDATETIME(), 0), Metadata = @Metadata
                 WHERE SemaphoreName = @SemaphoreName AND HolderId = @HolderId";
 
             await using var command = new SqlCommand(sql, connection);
             command.CommandTimeout = options.CommandTimeoutSeconds;
             command.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
             command.Parameters.AddWithValue("@HolderId", holderId);
-            command.Parameters.AddWithValue("@Now", now);
             command.Parameters.AddWithValue("@Metadata", metadataJson);
 
             int rowsAffected = await command.ExecuteNonQueryAsync(cancellationToken);
@@ -301,16 +306,15 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
             await using var connection = new SqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset expiryTime = DateTimeOffset.UtcNow.Subtract(slotTimeout);
-
             string sql = $@"
                 SELECT COUNT(1) FROM [{options.SchemaName}].[{options.TableName}]
-                WHERE SemaphoreName = @SemaphoreName AND LastHeartbeat >= @ExpiryTime";
+                WHERE SemaphoreName = @SemaphoreName
+                  AND LastHeartbeat >= DATEADD(millisecond, -@SlotTimeoutMs, TODATETIMEOFFSET(SYSUTCDATETIME(), 0))";
 
             await using var command = new SqlCommand(sql, connection);
             command.CommandTimeout = options.CommandTimeoutSeconds;
             command.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
-            command.Parameters.AddWithValue("@ExpiryTime", expiryTime);
+            command.Parameters.Add("@SlotTimeoutMs", SqlDbType.Int).Value = ToMilliseconds(slotTimeout);
 
             return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
         }
@@ -450,6 +454,10 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
         initializationLock.Dispose();
     }
 
+    // The timeout is at most 1 day (see ParameterValidation), so it fits in an int. Round up so
+    // that a timeout below 1 ms does not become 0.
+    private static int ToMilliseconds(TimeSpan timeout) => (int)Math.Ceiling(timeout.TotalMilliseconds);
+
     private void ThrowIfDisposed()
     {
         if (isDisposed)
@@ -482,9 +490,6 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
     {
         try
         {
-            await using var connection = new SqlConnection(options.ConnectionString);
-            await connection.OpenAsync(cancellationToken);
-
             // Use separate idempotent statements so a partial failure (e.g., table created but
             // index not yet) is recovered on the next initialisation without skipping the index.
             string tableName = options.TableName;
@@ -514,10 +519,13 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                         ON [{options.SchemaName}].[{tableName}] (SemaphoreName, LastHeartbeat);
                 END";
 
-            await using var command = new SqlCommand(sql, connection);
-            command.CommandTimeout = options.CommandTimeoutSeconds;
-
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await SqlServerTableInitializer.CreateIfNotExistsAsync(
+                options.ConnectionString,
+                options.SchemaName,
+                tableName,
+                sql,
+                options.CommandTimeoutSeconds,
+                cancellationToken);
 
             logger.LogInformation("Semaphore holders table [{Schema}].[{Table}] created or verified",
                 options.SchemaName, options.TableName);

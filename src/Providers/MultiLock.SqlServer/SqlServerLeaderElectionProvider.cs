@@ -53,16 +53,18 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
             await using var connection = new SqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
-            DateTimeOffset expiryTime = now.Subtract(lockTimeout);
 
-            // Try to acquire leadership using MERGE for atomic operation
+            // Try to acquire leadership using MERGE for atomic operation.
+            // All timestamps come from the database clock, not the client clock, so that
+            // participants whose clocks differ agree on when a lease has expired.
             string sql = $@"
+                DECLARE @Now DATETIMEOFFSET = TODATETIMEOFFSET(SYSUTCDATETIME(), 0);
+
                 MERGE [{options.SchemaName}].[{options.TableName}] AS target
                 USING (SELECT @ElectionGroup AS ElectionGroup) AS source
                 ON target.ElectionGroup = source.ElectionGroup
-                WHEN MATCHED AND (target.LastHeartbeat < @ExpiryTime OR target.LeaderId = @ParticipantId) THEN
+                WHEN MATCHED AND (target.LastHeartbeat < DATEADD(millisecond, -@LockTimeoutMs, @Now) OR target.LeaderId = @ParticipantId) THEN
                     UPDATE SET
                         LeaderId = @ParticipantId,
                         LeadershipAcquiredAt = @Now,
@@ -79,8 +81,7 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
 
             command.Parameters.AddWithValue("@ElectionGroup", electionGroup);
             command.Parameters.AddWithValue("@ParticipantId", participantId);
-            command.Parameters.AddWithValue("@Now", now);
-            command.Parameters.AddWithValue("@ExpiryTime", expiryTime);
+            command.Parameters.Add("@LockTimeoutMs", SqlDbType.Int).Value = ToMilliseconds(lockTimeout);
             command.Parameters.AddWithValue("@Metadata", metadataJson);
 
             object? result = await command.ExecuteScalarAsync(cancellationToken);
@@ -159,12 +160,11 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
             await using var connection = new SqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
 
             string sql = $@"
                 UPDATE [{options.SchemaName}].[{options.TableName}]
-                SET LastHeartbeat = @Now, Metadata = @Metadata
+                SET LastHeartbeat = TODATETIMEOFFSET(SYSUTCDATETIME(), 0), Metadata = @Metadata
                 WHERE ElectionGroup = @ElectionGroup AND LeaderId = @ParticipantId";
 
             await using var command = new SqlCommand(sql, connection);
@@ -172,7 +172,6 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
 
             command.Parameters.AddWithValue("@ElectionGroup", electionGroup);
             command.Parameters.AddWithValue("@ParticipantId", participantId);
-            command.Parameters.AddWithValue("@Now", now);
             command.Parameters.AddWithValue("@Metadata", metadataJson);
 
             int rowsAffected = await command.ExecuteNonQueryAsync(cancellationToken);
@@ -303,6 +302,10 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
         initializationLock.Dispose();
     }
 
+    // The timeout is at most 1 day (see ParameterValidation), so it fits in an int. Round up so
+    // that a timeout below 1 ms does not become 0.
+    private static int ToMilliseconds(TimeSpan timeout) => (int)Math.Ceiling(timeout.TotalMilliseconds);
+
     private void ThrowIfDisposed()
     {
         if (isDisposed)
@@ -335,11 +338,12 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
     {
         try
         {
-            await using var connection = new SqlConnection(options.ConnectionString);
-            await connection.OpenAsync(cancellationToken);
+            // Use separate idempotent statements so a table that exists without its index (for
+            // example one created by hand) still gets the index.
+            string ixName = $"IX_{options.TableName}_LastHeartbeat";
 
             string sql = $@"
-                IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[{options.SchemaName}].[{options.TableName}]') AND type in (N'U'))
+                IF OBJECT_ID(N'[{options.SchemaName}].[{options.TableName}]', N'U') IS NULL
                 BEGIN
                     CREATE TABLE [{options.SchemaName}].[{options.TableName}] (
                         ElectionGroup NVARCHAR(255) NOT NULL PRIMARY KEY,
@@ -348,14 +352,24 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
                         LastHeartbeat DATETIMEOFFSET NOT NULL,
                         Metadata NVARCHAR(MAX) NULL
                     );
+                END
 
-                    CREATE INDEX IX_{options.TableName}_LastHeartbeat ON [{options.SchemaName}].[{options.TableName}] (LastHeartbeat);
+                IF NOT EXISTS (
+                    SELECT 1 FROM sys.indexes
+                    WHERE name = N'{ixName}'
+                      AND object_id = OBJECT_ID(N'[{options.SchemaName}].[{options.TableName}]')
+                )
+                BEGIN
+                    CREATE INDEX {ixName} ON [{options.SchemaName}].[{options.TableName}] (LastHeartbeat);
                 END";
 
-            await using var command = new SqlCommand(sql, connection);
-            command.CommandTimeout = options.CommandTimeoutSeconds;
-
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await SqlServerTableInitializer.CreateIfNotExistsAsync(
+                options.ConnectionString,
+                options.SchemaName,
+                options.TableName,
+                sql,
+                options.CommandTimeoutSeconds,
+                cancellationToken);
 
             logger.LogInformation("Leader election table [{Schema}].[{Table}] created or verified",
                 options.SchemaName, options.TableName);

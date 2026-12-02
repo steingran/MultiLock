@@ -272,6 +272,122 @@ public class SqlServerSemaphoreIntegrationTests : IAsyncLifetime
         reportedCount.ShouldBe(maxCount);
     }
 
+    [Fact]
+    public async Task TryAcquireAsync_AfterSlotTimeoutExpires_ShouldFreeSlot()
+    {
+        // Arrange
+        var options = CreateOptions();
+        using var provider = new SqlServerSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        TimeSpan slotTimeout = TimeSpan.FromSeconds(3);
+
+        bool acquired1 = await provider.TryAcquireAsync(semaphoreName, "holder-1", 1, metadata, slotTimeout);
+        bool acquiredBeforeExpiry = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
+        int countBeforeExpiry = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
+
+        // Act - wait until holder-1's heartbeat is older than the slot timeout
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        int countAfterExpiry = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
+        bool acquiredAfterExpiry = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
+
+        // Assert
+        acquired1.ShouldBeTrue();
+        acquiredBeforeExpiry.ShouldBeFalse();
+        countBeforeExpiry.ShouldBe(1);
+        countAfterExpiry.ShouldBe(0);
+        acquiredAfterExpiry.ShouldBeTrue();
+        (await provider.IsHoldingAsync(semaphoreName, "holder-1")).ShouldBeFalse();
+        (await provider.IsHoldingAsync(semaphoreName, "holder-2")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeatAsync_BeforeSlotTimeoutExpires_ShouldKeepSlot()
+    {
+        // Arrange
+        var options = CreateOptions();
+        using var provider = new SqlServerSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        TimeSpan slotTimeout = TimeSpan.FromSeconds(4);
+
+        bool acquired1 = await provider.TryAcquireAsync(semaphoreName, "holder-1", 1, metadata, slotTimeout);
+
+        // Act - keep the heartbeat fresh for longer than the slot timeout
+        for (int i = 0; i < 3; i++)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            (await provider.UpdateHeartbeatAsync(semaphoreName, "holder-1", metadata)).ShouldBeTrue();
+        }
+
+        int count = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
+        bool acquired2 = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
+
+        // Assert
+        acquired1.ShouldBeTrue();
+        count.ShouldBe(1);
+        acquired2.ShouldBeFalse();
+        (await provider.IsHoldingAsync(semaphoreName, "holder-1")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ConcurrentInitialization_OfNewTable_ShouldNotFail()
+    {
+        // Several instances starting at once against a missing table must not fail while
+        // creating the table and index. Each instance is a separate provider, so the in-process
+        // initialization lock does not serialize them.
+        const int iterations = 5;
+        const int instanceCount = 8;
+        const int maxCount = 3;
+
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            string newTableName = $"test_semaphore_{Guid.NewGuid():N}";
+            var options = CreateOptions();
+            options.TableName = newTableName;
+
+            var providers = Enumerable.Range(0, instanceCount)
+                .Select(_ => new SqlServerSemaphoreProvider(Options.Create(options), logger))
+                .ToList();
+
+            try
+            {
+                // Act
+                bool[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
+                    provider.TryAcquireAsync(
+                        semaphoreName,
+                        $"holder-{i}",
+                        maxCount,
+                        new Dictionary<string, string>(),
+                        TimeSpan.FromMinutes(5)))));
+
+                // Assert
+                results.Count(r => r).ShouldBe(maxCount);
+            }
+            finally
+            {
+                foreach (SqlServerSemaphoreProvider provider in providers)
+                    provider.Dispose();
+
+                await DropTableAsync(newTableName);
+            }
+        }
+    }
+
+    private static async Task DropTableAsync(string tableToDrop)
+    {
+        try
+        {
+            await using var connection = new SqlConnection(ConnectionString);
+            await connection.OpenAsync();
+            await using SqlCommand cmd = connection.CreateCommand();
+            cmd.CommandText = $"IF OBJECT_ID(N'[{SchemaName}].[{tableToDrop}]', N'U') IS NOT NULL DROP TABLE [{SchemaName}].[{tableToDrop}]";
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch
+        {
+            // Best-effort cleanup — don't fail the test on teardown errors.
+        }
+    }
+
     private SqlServerSemaphoreOptions CreateOptions() => new()
     {
         ConnectionString = ConnectionString,
