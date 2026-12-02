@@ -444,7 +444,7 @@ await foreach (var change in service.GetLeadershipChangesAsync(cancellationToken
 
 #### Redis Provider
 
-- Uses atomic Redis commands (SET with NX and EX options)
+- Uses atomic Redis commands (`SET` with `NX` and an expiry)
 - Connection multiplexing is handled by StackExchange.Redis
 - No connection pool exhaustion under high concurrency
 
