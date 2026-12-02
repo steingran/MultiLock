@@ -496,6 +496,8 @@ builder.Services.AddPostgreSQLLeaderElection(
 
 ### Redis Provider
 
+Basic registration using the connection-string overload:
+
 ```csharp
 builder.Services.AddRedisLeaderElection(
     connectionString: "localhost:6379",
@@ -506,6 +508,27 @@ builder.Services.AddRedisLeaderElection(
         options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
     });
 ```
+
+To set Redis-specific options such as `LeaseDuration`, use the `Action<RedisLeaderElectionOptions>` overload:
+
+```csharp
+builder.Services.AddRedisLeaderElection(
+    redisOptions =>
+    {
+        redisOptions.ConnectionString = "localhost:6379";
+        redisOptions.LeaseDuration = TimeSpan.FromMinutes(2);
+    },
+    options =>
+    {
+        options.ElectionGroup = "my-service";
+        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
+        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+    });
+```
+
+`LeaseDuration` is the TTL applied to the Redis leader key on both initial acquire and each heartbeat renewal. It should be larger than `HeartbeatInterval` (ideally 2–3× to tolerate missed renewals) and larger than `HeartbeatTimeout`. The default is 2 minutes.
+
+The Redis provider uses `LeaseDuration` in place of `LeaderElectionOptions.LockTimeout`; `LockTimeout` has no effect on this provider.
 
 ### Azure Blob Storage Provider
 
@@ -613,7 +636,7 @@ Use `GetLeadershipChangesAsync()` to subscribe to these events and optionally fi
 - **HeartbeatInterval**: How often the leader sends heartbeats
 - **HeartbeatTimeout**: How long to wait before considering a leader dead
 - **ElectionInterval**: How often followers attempt to become leader
-- **LockTimeout**: Maximum time to hold a lock during election
+- **LockTimeout**: Maximum time to hold a lock during election. **Note:** the Redis provider ignores this value and uses `RedisLeaderElectionOptions.LeaseDuration` instead.
 - **AutoStart**: Whether to automatically start the election process
 
 ## Distributed Semaphores

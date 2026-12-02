@@ -30,6 +30,19 @@ public sealed class RedisLeaderElectionOptions
     /// than <see cref="LeaderElectionOptions.HeartbeatTimeout"/>.
     /// Default is 2 minutes.
     /// </summary>
+    ///
+
+    /// <summary>
+    /// Gets or sets the TTL applied to the leader key in Redis on acquire
+    /// and on each heartbeat renewal.
+    /// The Redis provider uses this value instead of
+    /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored
+    /// by this provider.
+    /// Should be larger than <see cref="LeaderElectionOptions.HeartbeatInterval"/>
+    /// (ideally at least 2–3× to tolerate missed renewals) and should be larger
+    /// than <see cref="LeaderElectionOptions.HeartbeatTimeout"/>.
+    /// Default is 2 minutes.
+    /// </summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
 
     /// <summary>
