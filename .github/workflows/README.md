@@ -66,23 +66,32 @@ The MultiLock project publishes **8 provider packages**, each containing the cor
 9. Validate packages using dotnet-validate
 10. Check for required metadata (license, repository)
 11. Upload packages as artifacts
-12. Push packages to NuGet.org (unless dry run)
-13. Push symbol packages (.snupkg) for debugging
-14. Create GitHub release with release notes
+12. Log in to NuGet.org with trusted publishing to get a temporary API key (unless dry run)
+13. Push packages to NuGet.org (unless dry run)
+14. Push symbol packages (.snupkg) for debugging
+15. Create GitHub release with release notes
 
 ---
 
 ## Setup Instructions
 
-### Required GitHub Secrets
+### NuGet Trusted Publishing
 
-To use the publish workflow, you need to configure the following secret in your GitHub repository:
+The publish workflow uses [NuGet trusted publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing) instead of a long-lived API key. The `NuGet/login` action exchanges the GitHub Actions OIDC token for a temporary nuget.org API key that is valid for 1 hour. There is no API key to store, rotate or renew.
 
-1. **`NUGET_API_KEY`** - Your NuGet.org API key
-   - Go to https://www.nuget.org/account/apikeys
-   - Create a new API key with "Push" permission
-   - Scope it to the MultiLock.* package pattern
-   - Add it to GitHub: Settings → Secrets and variables → Actions → New repository secret
+This needs two things:
+
+1. **A trusted publishing policy on nuget.org.** Sign in to nuget.org, click your username, choose **Trusted Publishing**, and add a policy with these values:
+   - **Package owner:** `steingran`
+   - **Glob pattern:** `MultiLock.*`
+   - **Repository Owner:** `steingran`
+   - **Repository:** `MultiLock`
+   - **Workflow File:** `publish-nuget.yml` (the file name only, without `.github/workflows/`)
+   - **Environment:** leave empty (the workflow does not use a GitHub environment)
+
+   If you rename `publish-nuget.yml`, update the policy too, or publishing fails.
+
+2. **The `NUGET_USER` GitHub secret.** Set it to the nuget.org profile name of the package owner (`steingran`), not the email address. Add it in GitHub under Settings → Secrets and variables → Actions → New repository secret.
 
 ### Repository Permissions
 
@@ -90,6 +99,7 @@ The workflows require the following permissions (already configured in the workf
 
 - **contents: write** - To create GitHub releases
 - **packages: write** - To publish packages
+- **id-token: write** - To request the GitHub OIDC token for NuGet trusted publishing
 - **checks: write** - To publish test results
 - **pull-requests: write** - To comment on PRs with test results
 
@@ -244,15 +254,16 @@ After publishing, verify packages on NuGet.org:
 **Problem:** Publishing to NuGet.org fails.
 
 **Possible causes:**
-1. **Invalid API key** - Regenerate and update the secret
+1. **NuGet login step fails** - No trusted publishing policy matches this repository and workflow file, the policy is inactive, or `NUGET_USER` is missing or wrong
 2. **Package already exists** - Increment version number
-3. **API key permissions** - Ensure "Push" permission is enabled
+3. **403 Forbidden on push** - The policy's package owner or glob pattern does not cover the package
 4. **Package ID conflict** - Check package naming
 
 **Solution:**
 - Check workflow logs for specific error
-- Verify `NUGET_API_KEY` secret is set correctly
-- Ensure API key has correct permissions and scope
+- On nuget.org, check under **Trusted Publishing** that the policy is **Active** and that repository owner, repository and workflow file (`publish-nuget.yml`) match
+- Verify the `NUGET_USER` secret is the nuget.org profile name, not an email address
+- Check that the job still has the `id-token: write` permission
 
 ### MinVer Version Incorrect
 
