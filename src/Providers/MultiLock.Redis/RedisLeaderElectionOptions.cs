@@ -66,9 +66,9 @@ public sealed class RedisLeaderElectionOptions
             throw new ArgumentException("Database number cannot be negative.", nameof(Database));
         }
 
-        if (LeaseDuration <= TimeSpan.Zero)
+        if (LeaseDuration < TimeSpan.FromMilliseconds(1))
         {
-            throw new ArgumentException("Lease duration must be positive.", nameof(LeaseDuration));
+            throw new ArgumentException("Lease duration must be at least 1 millisecond.", nameof(LeaseDuration));
         }
     }
 }

@@ -65,7 +65,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
             string json = JsonSerializer.Serialize(leaderData);
 
-            // Use SET with NX (only if not exists) and EX (expiration) for atomic operation
+            //  Use SET with NX (only if not exists) and an expiry of LeaseDuration for atomic operation
             bool acquired = await database.StringSetAsync(key, json, options.LeaseDuration, When.NotExists);
 
             if (acquired)
@@ -170,7 +170,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
             string now = DateTimeOffset.UtcNow.ToString("O");
             string metadataJson = JsonSerializer.Serialize(metadata);
-            long leaseMs = (long)this.options.LeaseDuration.TotalMilliseconds;
+            long leaseMs = (long)options.LeaseDuration.TotalMilliseconds;
 
             RedisResult result = await database.ScriptEvaluateAsync(script,
                 [key],

@@ -182,4 +182,35 @@ public class RedisProviderTests
         // Act & Assert
         Assert.Throws<ArgumentException>(() => invalidOptions.Validate());
     }
+
+    [Theory]
+    [InlineData(0)]           // zero
+    [InlineData(-1_000)]      // negative milliseconds (-1 second)
+    [InlineData(-1)]          // just below zero
+    public void Options_WithTooSmallLeaseDuration_ShouldThrow(int milliseconds)
+    {
+        var invalidOptions = new RedisLeaderElectionOptions
+        {
+            ConnectionString = "localhost:6379",
+            KeyPrefix = "test",
+            LeaseDuration = TimeSpan.FromMilliseconds(milliseconds)
+        };
+
+        Assert.Throws<ArgumentException>(() => invalidOptions.Validate());
+    }
+
+    [Fact]
+    public void Options_WithOneMillisecondLeaseDuration_ShouldSucceed()
+    {
+        var options = new RedisLeaderElectionOptions
+        {
+            ConnectionString = "localhost:6379",
+            KeyPrefix = "test",
+            LeaseDuration = TimeSpan.FromMilliseconds(1)
+        };
+
+        // Act & Assert
+        options.Validate();   // Should not throw
+        options.LeaseDuration.ShouldBe(TimeSpan.FromMilliseconds(1));
+    }
 }
