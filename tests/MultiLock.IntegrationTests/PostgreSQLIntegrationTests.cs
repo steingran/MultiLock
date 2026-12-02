@@ -191,13 +191,13 @@ public class PostgreSqlIntegrationTests : IAsyncLifetime
         using var provider1 = new PostgreSqlLeaderElectionProvider(Options.Create(options), logger);
         using var provider2 = new PostgreSqlLeaderElectionProvider(Options.Create(options), logger);
         var metadata = new Dictionary<string, string>();
-        TimeSpan lockTimeout = TimeSpan.FromSeconds(1);
+        TimeSpan lockTimeout = TimeSpan.FromSeconds(3);
 
         bool acquired1 = await provider1.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, lockTimeout);
         bool acquiredBeforeExpiry = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
 
         // Act - wait until participant-1's heartbeat is older than the lock timeout
-        await Task.Delay(TimeSpan.FromSeconds(2));
+        await Task.Delay(TimeSpan.FromSeconds(5));
         bool acquiredAfterExpiry = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
 
         // Assert

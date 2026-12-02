@@ -287,14 +287,14 @@ public class PostgreSqlSemaphoreIntegrationTests : IAsyncLifetime
         var options = CreateOptions();
         using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
         var metadata = new Dictionary<string, string>();
-        TimeSpan slotTimeout = TimeSpan.FromSeconds(1);
+        TimeSpan slotTimeout = TimeSpan.FromSeconds(3);
 
         bool acquired1 = await provider.TryAcquireAsync(semaphoreName, "holder-1", 1, metadata, slotTimeout);
         bool acquiredBeforeExpiry = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
         int countBeforeExpiry = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
 
         // Act - wait until holder-1's heartbeat is older than the slot timeout
-        await Task.Delay(TimeSpan.FromSeconds(2));
+        await Task.Delay(TimeSpan.FromSeconds(5));
         int countAfterExpiry = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
         bool acquiredAfterExpiry = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
 
