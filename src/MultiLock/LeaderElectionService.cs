@@ -13,7 +13,7 @@ namespace MultiLock;
 /// <para>
 /// This service implements both <see cref="IDisposable"/> and <see cref="IAsyncDisposable"/> for proper resource cleanup.
 /// When disposing, the service waits for in-progress operations (timer callbacks, <see cref="StopAsync"/>,
-/// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/> and <see cref="ReleaseLeadershipAsync"/>)
+/// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/>, <see cref="ReleaseLeadershipAsync"/> and <see cref="StepDownAsync"/>)
 /// to complete before releasing resources, preventing race conditions and ObjectDisposedException errors.
 /// </para>
 /// <para>
@@ -41,6 +41,10 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     private LeadershipStatus currentStatus = LeadershipStatus.NoLeader();
     private Timer? heartbeatTimer;
     private Timer? electionTimer;
+    // Whether this instance takes part in the election. When true, the election timer restarts after
+    // leadership is released or lost. Set by StartAsync and cleared by StepDownAsync.
+    // Read and written while stateLock is held.
+    private bool participating;
     private readonly Task broadcastTask;
     // 0 = not disposed, 1 = disposed. Set once with Interlocked so that only one caller runs the disposal body.
     private int disposeState;
@@ -138,6 +142,11 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
+                // StartAsync makes this instance take part in the election. Set this before the check below:
+                // after StepDownAsync and TryAcquireLeadershipAsync the heartbeat timer runs, and StartAsync
+                // must still make the instance rejoin the election.
+                participating = true;
+
                 if (heartbeatTimer != null || electionTimer != null)
                 {
                     return; // Already started
@@ -279,8 +288,49 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 // Stop heartbeat timer
                 await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
 
-                // Restart election timer
-                StartElectionTimer();
+                // Rejoin the election only if this instance takes part in it
+                if (participating)
+                {
+                    StartElectionTimer();
+                }
+            }
+            finally
+            {
+                stateLock.Release();
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    /// <summary>
+    /// Releases leadership if currently held by this instance and stops taking part in the election.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task StepDownAsync(CancellationToken cancellationToken = default)
+    {
+        EnterOperationOrThrow();
+        try
+        {
+            await stateLock.WaitAsync(cancellationToken);
+            try
+            {
+                // Clear this first, so that a later loss or release does not restart the election timer
+                participating = false;
+
+                if (currentStatus.IsLeader)
+                {
+                    await provider.ReleaseLeadershipAsync(options.ElectionGroup, ParticipantId, cancellationToken);
+                    await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationToken);
+                }
+
+                await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
+                await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
+
+                logger.LogInformation("Participant {ParticipantId} stepped down from the election", ParticipantId);
             }
             finally
             {
@@ -655,9 +705,12 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
                     await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationTokenSource.Token);
 
-                    // Stop heartbeat timer and start election timer
+                    // Stop heartbeat timer and, if this instance takes part in the election, start election timer
                     await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-                    StartElectionTimer();
+                    if (participating)
+                    {
+                        StartElectionTimer();
+                    }
                 }
                 else if (options.EnableDetailedLogging)
                 {
@@ -701,6 +754,13 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                     return;
 
                 if (currentStatus.IsLeader)
+                {
+                    return;
+                }
+
+                // The election timer was stopped (for example by StepDownAsync) while this callback
+                // waited for the lock. Do not run an election tick for a stopped timer.
+                if (electionTimer is null)
                 {
                     return;
                 }

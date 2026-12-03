@@ -45,11 +45,48 @@ public interface ILeaderElectionService : IDisposable
     Task<bool> TryAcquireLeadershipAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Releases leadership if currently held by this instance.
+    /// Releases leadership if currently held by this instance. The instance stays in the election.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// <para>
+    /// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, the instance rejoins the election
+    /// after the release. It can take leadership again on the next election attempt, after
+    /// <see cref="LeaderElectionOptions.ElectionInterval"/>, if no other instance takes it first.
+    /// </para>
+    /// <para>
+    /// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>false</c>, or after <see cref="StepDownAsync"/>,
+    /// the instance does not rejoin the election. It takes leadership again only when you call
+    /// <see cref="TryAcquireLeadershipAsync"/>.
+    /// </para>
+    /// <para>
+    /// To leave the election, use <see cref="StepDownAsync"/> instead.
+    /// </para>
+    /// </remarks>
     Task ReleaseLeadershipAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Releases leadership if currently held by this instance, and stops taking part in the election.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// <para>
+    /// After this call, the instance does not try to take leadership on its own, even when no other instance is
+    /// the leader. It stays idle until you call <see cref="TryAcquireLeadershipAsync"/> (one attempt) or start the
+    /// service again with <see cref="StartAsync"/>.
+    /// </para>
+    /// <para>
+    /// To use the service as a lock for a job that must run on only one instance ("take the lock, do the work,
+    /// release"), set <see cref="LeaderElectionOptions.AutoStart"/> to <c>false</c>, call
+    /// <see cref="TryAcquireLeadershipAsync"/>, do the work if it returns <c>true</c>, and then call
+    /// <see cref="ReleaseLeadershipAsync"/> or <see cref="StepDownAsync"/>.
+    /// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, call <see cref="StepDownAsync"/> to release,
+    /// because <see cref="ReleaseLeadershipAsync"/> rejoins the election.
+    /// </para>
+    /// </remarks>
+    Task StepDownAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Gets information about the current leader.
