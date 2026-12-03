@@ -174,6 +174,39 @@ public class AutoStartTests
     }
 
     [Fact]
+    public async Task TryAcquireLeadershipWithResultAsync_FailureWithAutoStartFalse_DoesNotRetry()
+    {
+        // Arrange
+        var provider = new CountingProvider { AcquireSucceeds = false };
+        await using LeaderElectionService service = CreateService(provider, autoStart: false);
+        await service.StartAsync();
+
+        // Act
+        LeadershipAcquisitionResult result = await service.TryAcquireLeadershipWithResultAsync();
+        await Task.Delay(Settle);
+
+        // Assert
+        result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
+        provider.AcquireCount.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadershipWithResultAsync_FailureWithAutoStartTrue_KeepsRetrying()
+    {
+        // Arrange
+        var provider = new CountingProvider { AcquireSucceeds = false };
+        await using LeaderElectionService service = CreateService(provider, autoStart: true);
+        await service.StartAsync();
+
+        // Act
+        LeadershipAcquisitionResult result = await service.TryAcquireLeadershipWithResultAsync();
+
+        // Assert
+        result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
+        await TestHelpers.WaitForConditionAsync(() => provider.AcquireCount >= 5, TimeSpan.FromSeconds(5), CancellationToken.None);
+    }
+
+    [Fact]
     public async Task ReleaseLeadershipAsync_WithAutoStartFalse_DoesNotRejoinElection()
     {
         // Arrange
