@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace MultiLock.PostgreSQL;
 
@@ -54,9 +55,7 @@ public sealed class PostgreSqlSemaphoreProvider : ISemaphoreProvider
             await using var connection = new NpgsqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
-            DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
             // ReadCommitted is sufficient because we use a per-semaphore advisory lock below to
             // serialize all concurrent acquisitions for the same semaphore name. SERIALIZABLE +
@@ -86,6 +85,22 @@ public sealed class PostgreSqlSemaphoreProvider : ISemaphoreProvider
                     lockCommand.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
                     await lockCommand.ExecuteNonQueryAsync(cancellationToken);
                 }
+
+                // Read the time from the database clock, not from this process, so the expiry check
+                // is correct even when the holders' clocks differ. Use clock_timestamp() after the
+                // advisory lock is held: now() is the start time of the transaction, which is before
+                // the wait for the lock. The same value is used for the cleanup, renew and insert
+                // below, so acquired_at and last_heartbeat of a new slot are equal.
+                DateTimeOffset now;
+                await using (var clockCommand = new NpgsqlCommand("SELECT clock_timestamp()", connection, transaction))
+                {
+                    clockCommand.CommandTimeout = options.CommandTimeoutSeconds;
+                    await using NpgsqlDataReader clockReader = await clockCommand.ExecuteReaderAsync(cancellationToken);
+                    await clockReader.ReadAsync(cancellationToken);
+                    now = clockReader.GetFieldValue<DateTimeOffset>(0);
+                }
+
+                DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
                 // Clean up expired slots
                 string cleanupSql = $@"
@@ -251,19 +266,18 @@ public sealed class PostgreSqlSemaphoreProvider : ISemaphoreProvider
             await using var connection = new NpgsqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
 
+            // Use the database clock so that all holders compare heartbeats against one clock.
             string sql = $@"
                 UPDATE {options.SchemaName}.{options.TableName}
-                SET last_heartbeat = @Now, metadata = @Metadata::jsonb
+                SET last_heartbeat = now(), metadata = @Metadata::jsonb
                 WHERE semaphore_name = @SemaphoreName AND holder_id = @HolderId";
 
             await using var command = new NpgsqlCommand(sql, connection);
             command.CommandTimeout = options.CommandTimeoutSeconds;
             command.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
             command.Parameters.AddWithValue("@HolderId", holderId);
-            command.Parameters.AddWithValue("@Now", now);
             command.Parameters.AddWithValue("@Metadata", metadataJson);
 
             int rowsAffected = await command.ExecuteNonQueryAsync(cancellationToken);
@@ -302,16 +316,15 @@ public sealed class PostgreSqlSemaphoreProvider : ISemaphoreProvider
             await using var connection = new NpgsqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset expiryTime = DateTimeOffset.UtcNow.Subtract(slotTimeout);
-
+            // Use the database clock so that the result does not depend on this process's clock.
             string sql = $@"
                 SELECT COUNT(*) FROM {options.SchemaName}.{options.TableName}
-                WHERE semaphore_name = @SemaphoreName AND last_heartbeat >= @ExpiryTime";
+                WHERE semaphore_name = @SemaphoreName AND last_heartbeat >= now() - @SlotTimeout";
 
             await using var command = new NpgsqlCommand(sql, connection);
             command.CommandTimeout = options.CommandTimeoutSeconds;
             command.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
-            command.Parameters.AddWithValue("@ExpiryTime", expiryTime);
+            command.Parameters.Add("@SlotTimeout", NpgsqlDbType.Interval).Value = slotTimeout;
 
             object? result = await command.ExecuteScalarAsync(cancellationToken);
             return Convert.ToInt32(result);
@@ -484,18 +497,9 @@ public sealed class PostgreSqlSemaphoreProvider : ISemaphoreProvider
     {
         try
         {
-            await using var connection = new NpgsqlConnection(options.ConnectionString);
-            await connection.OpenAsync(cancellationToken);
-
-            // Create schema if it doesn't exist
-            string createSchemaSql = $@"CREATE SCHEMA IF NOT EXISTS {options.SchemaName};";
-
-            await using var schemaCommand = new NpgsqlCommand(createSchemaSql, connection);
-            schemaCommand.CommandTimeout = options.CommandTimeoutSeconds;
-            await schemaCommand.ExecuteNonQueryAsync(cancellationToken);
-
-            // Create table if it doesn't exist
             string sql = $@"
+                CREATE SCHEMA IF NOT EXISTS {options.SchemaName};
+
                 CREATE TABLE IF NOT EXISTS {options.SchemaName}.{options.TableName} (
                     semaphore_name VARCHAR(255) NOT NULL,
                     holder_id VARCHAR(255) NOT NULL,
@@ -508,20 +512,17 @@ public sealed class PostgreSqlSemaphoreProvider : ISemaphoreProvider
                 CREATE INDEX IF NOT EXISTS idx_{(options.TableName.Length > 56 ? options.TableName[..56] : options.TableName)}_hb
                 ON {options.SchemaName}.{options.TableName} (semaphore_name, last_heartbeat);";
 
-            await using var command = new NpgsqlCommand(sql, connection);
-            command.CommandTimeout = options.CommandTimeoutSeconds;
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            // Several instances can start at the same time, so the creation is serialized in the
+            // database. An error is not treated as success: before, an error from CREATE SCHEMA was
+            // ignored even though the table had not been created.
+            await PostgreSqlTableInitializer.CreateIfNotExistsAsync(
+                options.ConnectionString,
+                options.SchemaName,
+                sql,
+                options.CommandTimeoutSeconds,
+                cancellationToken);
 
             logger.LogInformation("Semaphore table {Schema}.{Table} created or verified",
-                options.SchemaName, options.TableName);
-        }
-        catch (PostgresException ex) when (ex.SqlState is "42P07" or "42710" or "23505")
-        {
-            // 42P07: relation already exists - table was created concurrently
-            // 42710: type already exists - another process created the table concurrently
-            // 23505: duplicate key - another process created the table concurrently
-            // All are safe to ignore since the table now exists
-            logger.LogDebug("Semaphore table {Schema}.{Table} was created by another process",
                 options.SchemaName, options.TableName);
         }
         catch (Exception ex)
