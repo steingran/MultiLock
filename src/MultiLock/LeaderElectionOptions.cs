@@ -19,15 +19,20 @@ public sealed class LeaderElectionOptions
 
     /// <summary>
     /// Gets or sets the interval between heartbeat updates when this instance is the leader.
-    /// Default is 30 seconds.
+    /// Must be less than <see cref="LockTimeout"/>, and should be at most half of it.
+    /// Default is 10 seconds.
     /// </summary>
-    public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Gets or sets the timeout for considering a leader as failed.
-    /// Should be significantly larger than <see cref="HeartbeatInterval"/>.
-    /// Default is 90 seconds.
+    /// This property has no effect. Use <see cref="LockTimeout"/> to set how long after the last
+    /// heartbeat a leader is considered expired.
     /// </summary>
+    /// <remarks>
+    /// This property is kept only for binary compatibility. It is not used by the service or by any provider,
+    /// and it is not validated.
+    /// </remarks>
+    [Obsolete("HeartbeatTimeout has no effect. Use LockTimeout to set how long after the last heartbeat a leader is considered expired.")]
     public TimeSpan HeartbeatTimeout { get; set; } = TimeSpan.FromSeconds(90);
 
     /// <summary>
@@ -37,9 +42,18 @@ public sealed class LeaderElectionOptions
     public TimeSpan ElectionInterval { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Gets or sets the maximum time to wait for a lock acquisition during election.
-    /// Default is 30 seconds.
+    /// Gets or sets the lease expiry: how long after the last heartbeat the current leader is considered
+    /// expired, so that another participant can take over leadership.
+    /// This is not a time to wait for a lock.
+    /// Must be greater than <see cref="HeartbeatInterval"/>, and should be at least 2 times
+    /// <see cref="HeartbeatInterval"/> so that a late or failed heartbeat does not cause a healthy leader
+    /// to be replaced. Default is 30 seconds (3 heartbeats at the default <see cref="HeartbeatInterval"/>).
     /// </summary>
+    /// <remarks>
+    /// The service passes this value to the provider as the lock timeout. The InMemory, FileSystem, PostgreSQL
+    /// and SQL Server providers use it as the expiry. The Redis, Azure Blob Storage, Consul and ZooKeeper
+    /// providers ignore it and use their own lease, session TTL or session timeout setting.
+    /// </remarks>
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
@@ -93,11 +107,6 @@ public sealed class LeaderElectionOptions
             throw new ArgumentException("Heartbeat interval must be positive.", nameof(HeartbeatInterval));
         }
 
-        if (HeartbeatTimeout <= HeartbeatInterval)
-        {
-            throw new ArgumentException("Heartbeat timeout must be greater than heartbeat interval.", nameof(HeartbeatTimeout));
-        }
-
         if (ElectionInterval <= TimeSpan.Zero)
         {
             throw new ArgumentException("Election interval must be positive.", nameof(ElectionInterval));
@@ -106,6 +115,15 @@ public sealed class LeaderElectionOptions
         if (LockTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentException("Lock timeout must be positive.", nameof(LockTimeout));
+        }
+
+        if (LockTimeout <= HeartbeatInterval)
+        {
+            throw new ArgumentException(
+                $"Lock timeout ({LockTimeout}) must be greater than heartbeat interval ({HeartbeatInterval}). " +
+                "Otherwise another participant can take over from a healthy leader before its next heartbeat. " +
+                "Set LockTimeout to at least 2 times HeartbeatInterval.",
+                nameof(LockTimeout));
         }
 
         if (MaxRetryAttempts < 0)

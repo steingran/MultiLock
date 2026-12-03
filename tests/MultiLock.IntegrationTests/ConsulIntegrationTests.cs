@@ -512,7 +512,6 @@ public class ConsulIntegrationTests : IAsyncLifetime
                     options.ElectionGroup = electionGroup ?? "integration-test";
                     options.ParticipantId = participantId;
                     options.HeartbeatInterval = TimeSpan.FromSeconds(5);
-                    options.HeartbeatTimeout = TimeSpan.FromSeconds(15);
                 });
             })
             .Build();

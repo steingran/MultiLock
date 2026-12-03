@@ -99,7 +99,6 @@ public static class TestHelpers
             options.ParticipantId = participantId;
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = false;
         });

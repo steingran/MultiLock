@@ -24,6 +24,9 @@ public sealed class AzureBlobStorageLeaderElectionOptions
 
     /// <summary>
     /// Gets or inits the lease duration for blob leases.
+    /// The lease is renewed on each heartbeat. The Azure Blob Storage provider uses this value instead of
+    /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored by this provider.
+    /// Should be at least 2 times <see cref="LeaderElectionOptions.HeartbeatInterval"/>.
     /// Must be between 15 and 60 seconds, or -1 for infinite.
     /// Default is 60 seconds.
     /// </summary>

@@ -345,7 +345,6 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
                         leaderElectionOptions.ElectionGroup = "integration-test";
                         leaderElectionOptions.ParticipantId = participantId;
                         leaderElectionOptions.HeartbeatInterval = TimeSpan.FromSeconds(5);
-                        leaderElectionOptions.HeartbeatTimeout = TimeSpan.FromSeconds(15);
                     });
             })
             .Build();

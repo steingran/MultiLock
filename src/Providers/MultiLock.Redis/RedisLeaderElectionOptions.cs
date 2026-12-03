@@ -28,9 +28,8 @@ public sealed class RedisLeaderElectionOptions
     /// The Redis provider uses this value instead of
     /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored
     /// by this provider.
-    /// Should be larger than <see cref="LeaderElectionOptions.HeartbeatInterval"/>
-    /// (ideally at least 2–3× to tolerate missed renewals) and should be larger
-    /// than <see cref="LeaderElectionOptions.HeartbeatTimeout"/>.
+    /// Should be at least 2 times <see cref="LeaderElectionOptions.HeartbeatInterval"/>
+    /// (ideally 3 times or more) to tolerate missed renewals.
     /// Default is 2 minutes.
     /// </summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);

@@ -65,6 +65,15 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
         this.options.Validate();
 
+        if (this.options.LockTimeout < this.options.HeartbeatInterval * 2)
+        {
+            this.logger.LogWarning(
+                "LockTimeout ({LockTimeout}) is less than 2 times HeartbeatInterval ({HeartbeatInterval}). " +
+                "A single late heartbeat can let another participant take over from a healthy leader. " +
+                "Set LockTimeout to at least 2 times HeartbeatInterval",
+                this.options.LockTimeout, this.options.HeartbeatInterval);
+        }
+
         ParticipantId = this.options.ParticipantId ?? Environment.MachineName + "-" + Guid.NewGuid().ToString("N")[..8];
 
         // Initialize broadcast channel for leadership change notifications
