@@ -26,13 +26,13 @@ public sealed class PostgreSqlLeaderElectionOptions
     /// Gets or sets a value indicating whether to automatically create the leader election table if it doesn't exist.
     /// Default is true.
     /// </summary>
-    public bool AutoCreateTable { get; init; } = true;
+    public bool AutoCreateTable { get; set; } = true;
 
     /// <summary>
     /// Gets or sets the command timeout in seconds for PostgreSQL operations.
     /// Default is 30 seconds.
     /// </summary>
-    public int CommandTimeoutSeconds { get; init; } = 30;
+    public int CommandTimeoutSeconds { get; set; } = 30;
 
     /// <summary>
     /// Validates the configuration options.

@@ -26,15 +26,16 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 - **Consul: `SessionLockDelay` validation tightened.** The permitted maximum for `ConsulLeaderElectionOptions.SessionLockDelay` changed from **60 minutes** to **60 seconds**, matching Consul's own upper bound for session lock-delay. A value greater than 60 seconds now throws an `ArgumentException` at startup instead of being accepted.
 
   ```csharp
-  // ❌ Throws ArgumentException at startup (when the provider is constructed) —
-  //    the maximum is now 60 seconds, was previously 60 minutes:
-  var invalid = new ConsulLeaderElectionOptions { SessionLockDelay = TimeSpan.FromMinutes(5) };
+  builder.Services.AddConsulLeaderElection(options =>
+  {
+      // ❌ Throws ArgumentException at startup (when the provider is constructed) —
+      //    the maximum is now 60 seconds, was previously 60 minutes:
+      // options.SessionLockDelay = TimeSpan.FromMinutes(5);
 
-  // ✅ Valid — must be between 0 and 60 seconds (default is 15 seconds):
-  var valid = new ConsulLeaderElectionOptions { SessionLockDelay = TimeSpan.FromSeconds(15) };
+      // ✅ Valid — must be between 0 and 60 seconds (default is 15 seconds):
+      options.SessionLockDelay = TimeSpan.FromSeconds(15);
+  });
   ```
-
-  `SessionLockDelay` is an `init`-only property, so it is set through an object initializer (or configuration binding), not by reassignment.
 
   **Migration:** if you set `SessionLockDelay` above 60 seconds, lower it to 60 seconds or less. Configurations using the default (15 seconds) are unaffected.
 
