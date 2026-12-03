@@ -267,6 +267,59 @@ public class SqlServerIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Initialization_WhenAnotherSessionCreatesTableWithoutLock_ShouldSucceed()
+    {
+        // Simulates a process that creates the table without the application lock, for example
+        // an older version of this library during a rolling upgrade. The other session creates
+        // the table in an open transaction. The provider waits for that transaction, then finds
+        // the table and adds the missing index. SqlServerTableInitializerIntegrationTests covers
+        // the retry that runs when the CREATE itself fails.
+        string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+        SqlServerLeaderElectionOptions options = CreateOptions(tableName);
+
+        try
+        {
+            await using var otherConnection = new SqlConnection(connectionString);
+            await otherConnection.OpenAsync();
+            await using var otherTransaction = (SqlTransaction)await otherConnection.BeginTransactionAsync();
+            await using (SqlCommand create = otherConnection.CreateCommand())
+            {
+                create.Transaction = otherTransaction;
+                create.CommandText = $@"
+                    CREATE TABLE [dbo].[{tableName}] (
+                        ElectionGroup NVARCHAR(255) NOT NULL PRIMARY KEY,
+                        LeaderId NVARCHAR(255) NOT NULL,
+                        LeadershipAcquiredAt DATETIMEOFFSET NOT NULL,
+                        LastHeartbeat DATETIMEOFFSET NOT NULL,
+                        Metadata NVARCHAR(MAX) NULL
+                    );";
+                await create.ExecuteNonQueryAsync();
+            }
+
+            using var provider = new SqlServerLeaderElectionProvider(Options.Create(options), logger);
+
+            // Act
+            Task<bool> acquireTask = provider.TryAcquireLeadershipAsync(
+                "test-group", "participant-1", new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+
+            // Give the provider time to reach the table creation, which waits for the other transaction.
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            acquireTask.IsCompleted.ShouldBeFalse();
+            await otherTransaction.CommitAsync();
+
+            bool acquired = await acquireTask.WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Assert
+            acquired.ShouldBeTrue();
+            (await IndexExistsAsync(tableName, $"IX_{tableName}_LastHeartbeat")).ShouldBeTrue();
+        }
+        finally
+        {
+            await DropTableAsync(tableName);
+        }
+    }
+
+    [Fact]
     public async Task ConcurrentInitialization_OfNewTable_ShouldNotFail()
     {
         // Several instances starting at once against a missing table must not fail while
@@ -533,6 +586,17 @@ public class SqlServerIntegrationTests : IAsyncLifetime
         AutoCreateTable = true,
         CommandTimeoutSeconds = 30
     };
+
+    private static async Task<bool> IndexExistsAsync(string tableName, string indexName)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using SqlCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(1) FROM sys.indexes WHERE name = @IndexName AND object_id = OBJECT_ID(@TableName)";
+        command.Parameters.AddWithValue("@IndexName", indexName);
+        command.Parameters.AddWithValue("@TableName", $"[dbo].[{tableName}]");
+        return Convert.ToInt32(await command.ExecuteScalarAsync()) > 0;
+    }
 
     private static async Task DropTableAsync(string tableName)
     {
