@@ -351,15 +351,25 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         ThrowIfDisposed();
 
-        // If already leader, return immediately
-        if (currentStatus.IsLeader)
-            return;
-
-        // Wait for leadership acquisition event using the async enumerable API
-        await foreach (LeadershipChangedEventArgs e in GetLeadershipChangesAsync(cancellationToken))
+        // Subscribe before checking the current state, so that a change between the check
+        // and the subscription is not missed (issue #165).
+        Channel<LeadershipChangedEventArgs> subscriberChannel = RegisterSubscriber();
+        try
         {
-            if (e.BecameLeader)
+            // If already leader, return immediately
+            if (currentStatus.IsLeader)
                 return;
+
+            // Wait for leadership acquisition event
+            await foreach (LeadershipChangedEventArgs e in subscriberChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (e.BecameLeader)
+                    return;
+            }
+        }
+        finally
+        {
+            UnregisterSubscriber(subscriberChannel);
         }
     }
 
@@ -375,18 +385,28 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         ThrowIfDisposed();
 
-        // Check if a leader is already elected
-        LeaderInfo? currentLeader = await GetCurrentLeaderAsync(cancellationToken);
-        if (currentLeader != null)
-            return currentLeader;
-
-        // Wait for any leadership change event that results in a leader being elected
-        await foreach (LeadershipChangedEventArgs _ in GetLeadershipChangesAsync(cancellationToken))
+        // Subscribe before checking the current state, so that a change between the check
+        // and the subscription is not missed (issue #165).
+        Channel<LeadershipChangedEventArgs> subscriberChannel = RegisterSubscriber();
+        try
         {
-            // After each event, check if a leader is now elected
-            LeaderInfo? leader = await GetCurrentLeaderAsync(cancellationToken);
-            if (leader != null)
-                return leader;
+            // Check if a leader is already elected
+            LeaderInfo? currentLeader = await GetCurrentLeaderAsync(cancellationToken);
+            if (currentLeader != null)
+                return currentLeader;
+
+            // Wait for any leadership change event that results in a leader being elected
+            await foreach (LeadershipChangedEventArgs _ in subscriberChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                // After each event, check if a leader is now elected
+                LeaderInfo? leader = await GetCurrentLeaderAsync(cancellationToken);
+                if (leader != null)
+                    return leader;
+            }
+        }
+        finally
+        {
+            UnregisterSubscriber(subscriberChannel);
         }
 
         throw new OperationCanceledException(cancellationToken);
@@ -855,18 +875,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         ThrowIfDisposed();
 
-        // Create a dedicated channel for this subscriber
-        var subscriberChannel = Channel.CreateUnbounded<LeadershipChangedEventArgs>(new UnboundedChannelOptions
-        {
-            SingleWriter = true,
-            SingleReader = true
-        });
-
-        // Register the subscriber channel
-        lock (subscriberLock)
-        {
-            subscriberChannels.Add(subscriberChannel);
-        }
+        Channel<LeadershipChangedEventArgs> subscriberChannel = RegisterSubscriber();
 
         // Signal that the subscriber is now registered
         subscriberRegistered?.TrySetResult();
@@ -894,12 +903,39 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
         }
         finally
         {
-            // Unregister and complete the subscriber channel
-            lock (subscriberLock)
-            {
-                subscriberChannels.Remove(subscriberChannel);
-            }
-            subscriberChannel.Writer.TryComplete();
+            UnregisterSubscriber(subscriberChannel);
         }
+    }
+
+    /// <summary>
+    /// Creates a dedicated channel for a subscriber and registers it, so that it receives every
+    /// leadership change event broadcast after this call returns.
+    /// </summary>
+    private Channel<LeadershipChangedEventArgs> RegisterSubscriber()
+    {
+        var subscriberChannel = Channel.CreateUnbounded<LeadershipChangedEventArgs>(new UnboundedChannelOptions
+        {
+            SingleWriter = true,
+            SingleReader = true
+        });
+
+        lock (subscriberLock)
+        {
+            subscriberChannels.Add(subscriberChannel);
+        }
+
+        return subscriberChannel;
+    }
+
+    /// <summary>
+    /// Unregisters and completes a subscriber channel created by <see cref="RegisterSubscriber"/>.
+    /// </summary>
+    private void UnregisterSubscriber(Channel<LeadershipChangedEventArgs> subscriberChannel)
+    {
+        lock (subscriberLock)
+        {
+            subscriberChannels.Remove(subscriberChannel);
+        }
+        subscriberChannel.Writer.TryComplete();
     }
 }
