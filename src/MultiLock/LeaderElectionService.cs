@@ -26,6 +26,16 @@ namespace MultiLock;
 /// <item><description><see cref="StopAsync"/> never throws <see cref="ObjectDisposedException"/>, even when it runs at the same time as disposal.</description></item>
 /// </list>
 /// </para>
+/// <para>
+/// <strong>Participating in the election:</strong>
+/// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, <see cref="StartAsync"/> makes this instance
+/// participate in the election: it tries to acquire leadership and keeps trying on the election interval, also after
+/// leadership is lost or released. When <see cref="LeaderElectionOptions.AutoStart"/> is <c>false</c>,
+/// <see cref="StartAsync"/> does not contact the provider and starts no timer. The application then calls
+/// <see cref="TryAcquireLeadershipAsync"/> itself. When that call acquires leadership, the service sends heartbeats
+/// to keep it. When leadership is later lost or released, the instance stays idle until the application calls
+/// <see cref="TryAcquireLeadershipAsync"/> again. <see cref="StopAsync"/> ends participation.
+/// </para>
 /// </remarks>
 public sealed class LeaderElectionService : BackgroundService, ILeaderElectionService, IAsyncDisposable
 {
@@ -47,6 +57,10 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     // Number of in-progress operations that use stateLock or other disposable resources.
     // DisposeAsync waits for this to reach zero before it disposes those resources.
     private int activeOperations;
+    // True while this instance takes part in the election: it then retries acquisition on the election
+    // interval, also after leadership is lost or released. Set by StartAsync when AutoStart is true and
+    // cleared by StopAsync. Read and written only while stateLock is held.
+    private bool participating;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LeaderElectionService"/> class.
@@ -99,37 +113,25 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     public string ParticipantId { get; }
 
     /// <summary>
-    /// Executes the background leader election process.
+    /// Not used. The election is driven by <see cref="StartAsync"/> and the service's timers.
     /// </summary>
     /// <param name="stoppingToken">A token that is triggered when the service should stop.</param>
-    /// <returns>A task that represents the asynchronous operation.</returns>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        if (!options.AutoStart)
-        {
-            return;
-        }
-
-        try
-        {
-            await StartElectionProcessAsync(stoppingToken);
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // Expected when service is stopping
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error in leader election background service");
-            throw;
-        }
-    }
+    /// <returns>A completed task.</returns>
+    // BackgroundService.ExecuteAsync is abstract and must be implemented, but StartAsync is overridden
+    // and does not call base.StartAsync, so this method is never reached via the hosted-service path.
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.CompletedTask;
 
     /// <summary>
     /// Starts the leader election process.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, this instance starts to participate in the
+    /// election: it tries to acquire leadership now and retries on the election interval. When it is <c>false</c>,
+    /// this method does not contact the provider and starts no timer; call <see cref="TryAcquireLeadershipAsync"/>
+    /// to take leadership.
+    /// </remarks>
     public override async Task StartAsync(CancellationToken cancellationToken = default)
     {
         EnterOperationOrThrow();
@@ -138,6 +140,16 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
+                if (!options.AutoStart)
+                {
+                    logger.LogInformation(
+                        "Leader election service for participant {ParticipantId} started with AutoStart disabled; call TryAcquireLeadershipAsync to acquire leadership",
+                        ParticipantId);
+                    return;
+                }
+
+                participating = true;
+
                 if (heartbeatTimer != null || electionTimer != null)
                 {
                     return; // Already started
@@ -178,6 +190,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             try
             {
                 logger.LogInformation("Stopping leader election service for participant {ParticipantId}", ParticipantId);
+
+                participating = false;
 
                 // Release leadership if we have it BEFORE completing the broadcast channel
                 // This ensures the leadership lost event is broadcast to subscribers
@@ -234,6 +248,12 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     /// A task that represents the asynchronous operation. The task result contains a value indicating
     /// whether leadership was successfully acquired.
     /// </returns>
+    /// <remarks>
+    /// When leadership is acquired, the service sends heartbeats to keep it. This method does not make the
+    /// instance participate in the election. When the attempt fails, the service retries on the election
+    /// interval only if <see cref="StartAsync"/> started the election (<see cref="LeaderElectionOptions.AutoStart"/>
+    /// is <c>true</c>); otherwise the instance stays idle until this method is called again.
+    /// </remarks>
     public async Task<bool> TryAcquireLeadershipAsync(CancellationToken cancellationToken = default)
     {
         EnterOperationOrThrow();
@@ -242,7 +262,16 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
-                return await TryAcquireLeadershipInternalAsync(cancellationToken);
+                bool acquired = await TryAcquireLeadershipInternalAsync(cancellationToken);
+
+                // Keep retrying only while this instance participates in the election.
+                // Do not reset an election timer that is already running.
+                if (!acquired && participating && electionTimer == null)
+                {
+                    StartElectionTimer();
+                }
+
+                return acquired;
             }
             finally
             {
@@ -260,6 +289,11 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// After the release, the service retries acquisition on the election interval only if this instance
+    /// participates in the election (<see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c> and
+    /// <see cref="StartAsync"/> was called).
+    /// </remarks>
     public async Task ReleaseLeadershipAsync(CancellationToken cancellationToken = default)
     {
         EnterOperationOrThrow();
@@ -280,7 +314,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
 
                 // Restart election timer
-                StartElectionTimer();
+                if (participating)
+                    StartElectionTimer();
             }
             finally
             {
@@ -675,9 +710,10 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
                     await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationTokenSource.Token);
 
-                    // Stop heartbeat timer and start election timer
+                    // Stop heartbeat timer, and start election timer if this instance participates
                     await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-                    StartElectionTimer();
+                    if (participating)
+                        StartElectionTimer();
                 }
                 else if (options.EnableDetailedLogging)
                 {

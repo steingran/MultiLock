@@ -638,7 +638,7 @@ Use `GetLeadershipChangesAsync()` to subscribe to these events and optionally fi
 - **HeartbeatTimeout**: How long to wait before considering a leader dead
 - **ElectionInterval**: How often followers attempt to become leader
 - **LockTimeout**: Maximum time to hold a lock during election. **Note:** the Redis provider ignores this value and uses `RedisLeaderElectionOptions.LeaseDuration` instead.
-- **AutoStart**: Whether to automatically start the election process
+- **AutoStart**: Whether to automatically start the election process when the service starts (default `true`). When `false`, the service does not try to acquire leadership by itself. Call `TryAcquireLeadershipAsync()` to take leadership; the service keeps it with heartbeats, but does not try again by itself after leadership is lost or released.
 
 ## Distributed Semaphores
 
