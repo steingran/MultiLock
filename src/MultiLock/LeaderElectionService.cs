@@ -13,7 +13,7 @@ namespace MultiLock;
 /// <para>
 /// This service implements both <see cref="IDisposable"/> and <see cref="IAsyncDisposable"/> for proper resource cleanup.
 /// When disposing, the service waits for in-progress operations (timer callbacks, <see cref="StopAsync"/>,
-/// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/> and <see cref="ReleaseLeadershipAsync"/>)
+/// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/>, <see cref="ReleaseLeadershipAsync"/> and <see cref="StepDownAsync"/>)
 /// to complete before releasing resources, preventing race conditions and ObjectDisposedException errors.
 /// </para>
 /// <para>
@@ -34,7 +34,7 @@ namespace MultiLock;
 /// <see cref="StartAsync"/> does not contact the provider and starts no timer. The application then calls
 /// <see cref="TryAcquireLeadershipAsync"/> itself. When that call acquires leadership, the service sends heartbeats
 /// to keep it. When leadership is later lost or released, the instance stays idle until the application calls
-/// <see cref="TryAcquireLeadershipAsync"/> again. <see cref="StopAsync"/> ends participation.
+/// <see cref="TryAcquireLeadershipAsync"/> again. <see cref="StopAsync"/> and <see cref="StepDownAsync"/> end participation.
 /// </para>
 /// </remarks>
 public sealed class LeaderElectionService : BackgroundService, ILeaderElectionService, IAsyncDisposable
@@ -59,7 +59,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     private int activeOperations;
     // True while this instance takes part in the election: it then retries acquisition on the election
     // interval, also after leadership is lost or released. Set by StartAsync when AutoStart is true and
-    // cleared by StopAsync. Read and written only while stateLock is held.
+    // cleared by StopAsync and StepDownAsync. Read and written only while stateLock is held.
     private bool participating;
 
     /// <summary>
@@ -316,6 +316,44 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 // Restart election timer
                 if (participating)
                     StartElectionTimer();
+            }
+            finally
+            {
+                stateLock.Release();
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    /// <summary>
+    /// Releases leadership if currently held by this instance and stops taking part in the election.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task StepDownAsync(CancellationToken cancellationToken = default)
+    {
+        EnterOperationOrThrow();
+        try
+        {
+            await stateLock.WaitAsync(cancellationToken);
+            try
+            {
+                // Clear this first, so that a later loss or release does not restart the election timer
+                participating = false;
+
+                if (currentStatus.IsLeader)
+                {
+                    await provider.ReleaseLeadershipAsync(options.ElectionGroup, ParticipantId, cancellationToken);
+                    await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationToken);
+                }
+
+                await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
+                await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
+
+                logger.LogInformation("Participant {ParticipantId} stepped down from the election", ParticipantId);
             }
             finally
             {
@@ -757,6 +795,13 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                     return;
 
                 if (currentStatus.IsLeader)
+                {
+                    return;
+                }
+
+                // The election timer was stopped (for example by StepDownAsync) while this callback
+                // waited for the lock. Do not run an election tick for a stopped timer.
+                if (electionTimer is null)
                 {
                     return;
                 }

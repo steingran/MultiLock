@@ -620,6 +620,27 @@ builder.Services.AddZooKeeperLeaderElection(options =>
 3. **Heartbeat**: The leader sends periodic heartbeats to maintain leadership
 4. **Failover**: If the leader fails, a new election occurs automatically
 
+### Releasing Leadership and Stepping Down
+
+- `ReleaseLeadershipAsync()` releases leadership, and the instance stays in the election. With `AutoStart = true` the instance can take leadership again on the next election attempt.
+- `StepDownAsync()` releases leadership and the instance leaves the election. It stays idle until you call `TryAcquireLeadershipAsync()` (one attempt) or `StartAsync()` with `AutoStart = true`.
+
+To run a job on exactly one instance ("take the lock, do the work, release"):
+
+```csharp
+if (await leaderElection.TryAcquireLeadershipAsync(cancellationToken))
+{
+    try
+    {
+        await DoWorkAsync(cancellationToken);
+    }
+    finally
+    {
+        await leaderElection.StepDownAsync(cancellationToken);
+    }
+}
+```
+
 ### Leadership Change Events
 
 The service provides an AsyncEnumerable API for observing leadership changes:
