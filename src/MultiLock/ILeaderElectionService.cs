@@ -25,6 +25,12 @@ public interface ILeaderElectionService : IDisposable
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, this instance starts to participate in the
+    /// election: it tries to acquire leadership now and retries on the election interval, also after leadership is
+    /// lost or released. When it is <c>false</c>, this method does not contact the provider and starts no timer;
+    /// call <see cref="TryAcquireLeadershipAsync"/> to take leadership.
+    /// </remarks>
     Task StartAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -32,6 +38,7 @@ public interface ILeaderElectionService : IDisposable
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>After this call the instance no longer participates in the election.</remarks>
     Task StopAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -42,6 +49,13 @@ public interface ILeaderElectionService : IDisposable
     /// A task that represents the asynchronous operation. The task result contains a value indicating
     /// whether leadership was successfully acquired.
     /// </returns>
+    /// <remarks>
+    /// When leadership is acquired, the service sends heartbeats to keep it. This method does not make the
+    /// instance participate in the election. When the attempt fails, the service retries on the election
+    /// interval only if <see cref="StartAsync"/> started the election (<see cref="LeaderElectionOptions.AutoStart"/>
+    /// is <c>true</c>). With <see cref="LeaderElectionOptions.AutoStart"/> set to <c>false</c>, the instance stays
+    /// idle after a failed attempt, or after leadership is lost or released, until this method is called again.
+    /// </remarks>
     Task<bool> TryAcquireLeadershipAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -49,6 +63,11 @@ public interface ILeaderElectionService : IDisposable
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// After the release, the service retries acquisition on the election interval only if this instance
+    /// participates in the election (<see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c> and
+    /// <see cref="StartAsync"/> was called).
+    /// </remarks>
     Task ReleaseLeadershipAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
