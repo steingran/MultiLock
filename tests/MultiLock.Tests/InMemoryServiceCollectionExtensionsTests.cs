@@ -85,21 +85,16 @@ public class InMemoryServiceCollectionExtensionsTests
     }
 
     [Fact]
-    public void AddInMemoryLeaderElection_ShouldAllowMultipleCalls()
+    public void AddInMemoryLeaderElection_SecondCall_ShouldThrowInvalidOperationException()
     {
         // Arrange
         var services = new ServiceCollection();
         services.AddLogging();
-
-        // Act
         services.AddInMemoryLeaderElection();
-        services.AddInMemoryLeaderElection(options => options.ElectionGroup = "group1");
 
-        // Assert
-        ServiceProvider provider = services.BuildServiceProvider();
-        ILeaderElectionProvider? leaderElectionProvider = provider.GetService<ILeaderElectionProvider>();
-        leaderElectionProvider.ShouldNotBeNull();
-        leaderElectionProvider.ShouldBeOfType<InMemoryLeaderElectionProvider>();
+        // Act & Assert
+        Should.Throw<InvalidOperationException>(() =>
+            services.AddInMemoryLeaderElection(options => options.ElectionGroup = "group1"));
     }
 
     // AddInMemorySemaphore tests

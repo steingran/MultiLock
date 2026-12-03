@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace MultiLock.ZooKeeper;
 
@@ -93,6 +94,132 @@ public static class ZooKeeperServiceCollectionExtensions
                 options.SessionTimeout = sessionTimeout;
             },
             configureLeaderElectionOptions);
+    }
+
+    // Keyed Leader Election Methods
+
+    /// <summary>
+    /// Adds a named (keyed) ZooKeeper leader election to the dependency injection container.
+    /// Use this to take part in more than one election from the same application.
+    /// Each named election gets its own provider, its own provider options and its own leader election options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the ZooKeeper options of this election.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedZooKeeperLeaderElection(
+        this IServiceCollection services,
+        string name,
+        Action<ZooKeeperLeaderElectionOptions> configureOptions,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedLeaderElection(
+            name,
+            serviceProvider => CreateKeyedLeaderElectionProvider(serviceProvider, name),
+            configureLeaderElectionOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) ZooKeeper leader election to the dependency injection container with connection string.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="connectionString">The ZooKeeper connection string.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedZooKeeperLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedZooKeeperLeaderElection(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureLeaderElectionOptions);
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) ZooKeeper leader election to the dependency injection container with connection string and root path.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="connectionString">The ZooKeeper connection string.</param>
+    /// <param name="rootPath">The root path for leader election nodes.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedZooKeeperLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        string rootPath,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedZooKeeperLeaderElection(
+            name,
+            options =>
+            {
+                options.ConnectionString = connectionString;
+                options.RootPath = rootPath;
+            },
+            configureLeaderElectionOptions);
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) ZooKeeper leader election to the dependency injection container with full configuration.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="connectionString">The ZooKeeper connection string.</param>
+    /// <param name="rootPath">The root path for leader election nodes.</param>
+    /// <param name="sessionTimeout">The session timeout for ZooKeeper connections.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedZooKeeperLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        string rootPath,
+        TimeSpan sessionTimeout,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedZooKeeperLeaderElection(
+            name,
+            options =>
+            {
+                options.ConnectionString = connectionString;
+                options.RootPath = rootPath;
+                options.SessionTimeout = sessionTimeout;
+            },
+            configureLeaderElectionOptions);
+    }
+
+    private static ZooKeeperLeaderElectionProvider CreateKeyedLeaderElectionProvider(IServiceProvider serviceProvider, string name)
+    {
+        ZooKeeperLeaderElectionOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<ZooKeeperLeaderElectionOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<ZooKeeperLeaderElectionProvider>(serviceProvider, Options.Create(options));
     }
 
     // Semaphore Methods

@@ -21,6 +21,27 @@ public static class InMemoryServiceCollectionExtensions
     }
 
     /// <summary>
+    /// Adds a named (keyed) In-Memory leader election to the dependency injection container.
+    /// Use this to take part in more than one election from the same application.
+    /// Each named election gets its own provider instance and its own leader election options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedInMemoryLeaderElection(
+        this IServiceCollection services,
+        string name,
+        Action<LeaderElectionOptions>? configureOptions = null)
+    {
+        return services.AddKeyedLeaderElection<InMemoryLeaderElectionProvider>(name, configureOptions);
+    }
+
+    /// <summary>
     /// Adds In-Memory semaphore services to the dependency injection container.
     /// </summary>
     /// <param name="services">The service collection.</param>
