@@ -45,6 +45,36 @@ public interface ILeaderElectionService : IDisposable
     Task<bool> TryAcquireLeadershipAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Attempts to acquire leadership immediately and reports why the attempt did or did not succeed.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>
+    /// A task that represents the asynchronous operation. The task result says whether this instance
+    /// acquired leadership (<see cref="LeadershipAcquisitionStatus.Acquired"/>), another participant holds it
+    /// (<see cref="LeadershipAcquisitionStatus.HeldByOther"/>), or the attempt failed
+    /// (<see cref="LeadershipAcquisitionStatus.Failed"/>, with the exception in <see cref="LeadershipAcquisitionResult.Error"/>).
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// Unlike <see cref="TryAcquireLeadershipAsync"/>, which returns <c>false</c> both when another participant
+    /// is the leader and when the provider fails, this method lets the caller tell these cases apart.
+    /// For example, a caller can choose to run work anyway when the lock backend is unavailable.
+    /// </para>
+    /// <para>
+    /// A provider exception does not propagate; it is returned as <see cref="LeadershipAcquisitionStatus.Failed"/>.
+    /// This includes an error while reading the current leader after the provider has refused leadership.
+    /// If <paramref name="cancellationToken"/> is cancelled, the method throws <see cref="OperationCanceledException"/>.
+    /// </para>
+    /// <para>
+    /// A successful acquisition has the same effects as one through <see cref="TryAcquireLeadershipAsync"/>:
+    /// the status changes, a leadership change event is published and heartbeats start. If this instance is
+    /// already the leader, the provider is asked again, and the result is <see cref="LeadershipAcquisitionStatus.Acquired"/>
+    /// when the provider confirms it.
+    /// </para>
+    /// </remarks>
+    Task<LeadershipAcquisitionResult> TryAcquireLeadershipWithResultAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Releases leadership if currently held by this instance.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>

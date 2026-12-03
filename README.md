@@ -629,6 +629,29 @@ The service provides an AsyncEnumerable API for observing leadership changes:
 
 Use `GetLeadershipChangesAsync()` to subscribe to these events and optionally filter by event type using `LeadershipEventType` flags.
 
+### Acquiring Leadership on Demand
+
+`TryAcquireLeadershipAsync()` returns `false` both when another instance is the leader and when the provider fails (it logs the error). To tell these cases apart, use `TryAcquireLeadershipWithResultAsync()`. It returns a `LeadershipAcquisitionResult` whose `Status` is `Acquired`, `HeldByOther` or `Failed`. When the status is `Failed`, `Error` holds the provider exception. Cancellation still throws `OperationCanceledException`.
+
+```csharp
+LeadershipAcquisitionResult result = await _leaderElection.TryAcquireLeadershipWithResultAsync(cancellationToken);
+
+switch (result.Status)
+{
+    case LeadershipAcquisitionStatus.Acquired:
+        await DoLeaderWork(cancellationToken);
+        break;
+    case LeadershipAcquisitionStatus.HeldByOther:
+        _logger.LogInformation("Leader is {LeaderId}", result.CurrentLeader?.LeaderId);
+        break;
+    case LeadershipAcquisitionStatus.Failed:
+        // The lock backend is unavailable. Here we choose to fail open and run the work anyway.
+        _logger.LogWarning(result.Error, "Could not reach the lock backend; running the work anyway");
+        await DoLeaderWork(cancellationToken);
+        break;
+}
+```
+
 ### Configuration Options
 
 - **ElectionGroup**: Logical group name for the election (multiple services can have different groups)

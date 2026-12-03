@@ -256,6 +256,49 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     }
 
     /// <summary>
+    /// Attempts to acquire leadership immediately and reports why the attempt did or did not succeed.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>
+    /// A task that represents the asynchronous operation. The task result says whether this instance
+    /// acquired leadership, another participant holds it, or the attempt failed with an error.
+    /// </returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <remarks>
+    /// Provider errors are returned as <see cref="LeadershipAcquisitionStatus.Failed"/> with the exception in
+    /// <see cref="LeadershipAcquisitionResult.Error"/>. See <see cref="ILeaderElectionService.TryAcquireLeadershipWithResultAsync"/>.
+    /// </remarks>
+    public async Task<LeadershipAcquisitionResult> TryAcquireLeadershipWithResultAsync(CancellationToken cancellationToken = default)
+    {
+        EnterOperationOrThrow();
+        try
+        {
+            await stateLock.WaitAsync(cancellationToken);
+            try
+            {
+                LeadershipAcquisitionResult result = await TryAcquireLeadershipCoreAsync(cancellationToken);
+
+                // The shared core path reports every exception as Failed, so that the bool method and the
+                // timer keep swallowing errors. This method surfaces cancellation by the caller instead.
+                if (result.Status == LeadershipAcquisitionStatus.Failed)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                return result;
+            }
+            finally
+            {
+                stateLock.Release();
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    /// <summary>
     /// Releases leadership if currently held by this instance.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
@@ -517,6 +560,21 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
     private async Task<bool> TryAcquireLeadershipInternalAsync(CancellationToken cancellationToken)
     {
+        LeadershipAcquisitionResult result = await TryAcquireLeadershipCoreAsync(cancellationToken);
+        return result.IsAcquired;
+    }
+
+    /// <summary>
+    /// The single implementation of a leadership acquisition attempt, shared by both public acquire methods,
+    /// the initial attempt in <see cref="StartElectionProcessAsync"/> and the election timer.
+    /// All side effects of a successful acquisition happen here. Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    /// <remarks>
+    /// Every exception, including cancellation, is logged and returned as <see cref="LeadershipAcquisitionStatus.Failed"/>.
+    /// Callers that must not swallow cancellation check the token themselves.
+    /// </remarks>
+    private async Task<LeadershipAcquisitionResult> TryAcquireLeadershipCoreAsync(CancellationToken cancellationToken)
+    {
         try
         {
             bool acquired = await provider.TryAcquireLeadershipAsync(
@@ -541,7 +599,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 StartHeartbeatTimer();
 
                 logger.LogInformation("Successfully acquired leadership for participant {ParticipantId}", ParticipantId);
-                return true;
+                return LeadershipAcquisitionResult.Acquired(leaderInfo);
             }
             else
             {
@@ -551,13 +609,13 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
                 logger.LogDebug("Failed to acquire leadership for participant {ParticipantId}. Current leader: {CurrentLeader}",
                     ParticipantId, currentLeader?.LeaderId ?? "None");
-                return false;
+                return LeadershipAcquisitionResult.HeldByOther(currentLeader);
             }
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Error during leadership acquisition attempt for participant {ParticipantId}", ParticipantId);
-            return false;
+            return LeadershipAcquisitionResult.Failed(ex);
         }
     }
 
