@@ -13,7 +13,7 @@ namespace MultiLock;
 /// <para>
 /// This service implements both <see cref="IDisposable"/> and <see cref="IAsyncDisposable"/> for proper resource cleanup.
 /// When disposing, the service waits for in-progress operations (timer callbacks, <see cref="StopAsync"/>,
-/// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/> and <see cref="ReleaseLeadershipAsync"/>)
+/// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/>, <see cref="ReleaseLeadershipAsync"/> and <see cref="StepDownAsync"/>)
 /// to complete before releasing resources, preventing race conditions and ObjectDisposedException errors.
 /// </para>
 /// <para>
@@ -25,6 +25,16 @@ namespace MultiLock;
 /// <item><description>The service waits up to 10 seconds for in-progress operations to complete during disposal.</description></item>
 /// <item><description><see cref="StopAsync"/> never throws <see cref="ObjectDisposedException"/>, even when it runs at the same time as disposal.</description></item>
 /// </list>
+/// </para>
+/// <para>
+/// <strong>Participating in the election:</strong>
+/// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, <see cref="StartAsync"/> makes this instance
+/// participate in the election: it tries to acquire leadership and keeps trying on the election interval, also after
+/// leadership is lost or released. When <see cref="LeaderElectionOptions.AutoStart"/> is <c>false</c>,
+/// <see cref="StartAsync"/> does not contact the provider and starts no timer. The application then calls
+/// <see cref="TryAcquireLeadershipAsync"/> itself. When that call acquires leadership, the service sends heartbeats
+/// to keep it. When leadership is later lost or released, the instance stays idle until the application calls
+/// <see cref="TryAcquireLeadershipAsync"/> again. <see cref="StopAsync"/> and <see cref="StepDownAsync"/> end participation.
 /// </para>
 /// </remarks>
 public sealed class LeaderElectionService : BackgroundService, ILeaderElectionService, IAsyncDisposable
@@ -47,6 +57,10 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     // Number of in-progress operations that use stateLock or other disposable resources.
     // DisposeAsync waits for this to reach zero before it disposes those resources.
     private int activeOperations;
+    // True while this instance takes part in the election: it then retries acquisition on the election
+    // interval, also after leadership is lost or released. Set by StartAsync when AutoStart is true and
+    // cleared by StopAsync and StepDownAsync. Read and written only while stateLock is held.
+    private bool participating;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LeaderElectionService"/> class.
@@ -99,37 +113,25 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     public string ParticipantId { get; }
 
     /// <summary>
-    /// Executes the background leader election process.
+    /// Not used. The election is driven by <see cref="StartAsync"/> and the service's timers.
     /// </summary>
     /// <param name="stoppingToken">A token that is triggered when the service should stop.</param>
-    /// <returns>A task that represents the asynchronous operation.</returns>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        if (!options.AutoStart)
-        {
-            return;
-        }
-
-        try
-        {
-            await StartElectionProcessAsync(stoppingToken);
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // Expected when service is stopping
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error in leader election background service");
-            throw;
-        }
-    }
+    /// <returns>A completed task.</returns>
+    // BackgroundService.ExecuteAsync is abstract and must be implemented, but StartAsync is overridden
+    // and does not call base.StartAsync, so this method is never reached via the hosted-service path.
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.CompletedTask;
 
     /// <summary>
     /// Starts the leader election process.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// When <see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c>, this instance starts to participate in the
+    /// election: it tries to acquire leadership now and retries on the election interval. When it is <c>false</c>,
+    /// this method does not contact the provider and starts no timer; call <see cref="TryAcquireLeadershipAsync"/>
+    /// to take leadership.
+    /// </remarks>
     public override async Task StartAsync(CancellationToken cancellationToken = default)
     {
         EnterOperationOrThrow();
@@ -138,6 +140,16 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
+                if (!options.AutoStart)
+                {
+                    logger.LogInformation(
+                        "Leader election service for participant {ParticipantId} started with AutoStart disabled; call TryAcquireLeadershipAsync to acquire leadership",
+                        ParticipantId);
+                    return;
+                }
+
+                participating = true;
+
                 if (heartbeatTimer != null || electionTimer != null)
                 {
                     return; // Already started
@@ -178,6 +190,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             try
             {
                 logger.LogInformation("Stopping leader election service for participant {ParticipantId}", ParticipantId);
+
+                participating = false;
 
                 // Release leadership if we have it BEFORE completing the broadcast channel
                 // This ensures the leadership lost event is broadcast to subscribers
@@ -234,6 +248,12 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     /// A task that represents the asynchronous operation. The task result contains a value indicating
     /// whether leadership was successfully acquired.
     /// </returns>
+    /// <remarks>
+    /// When leadership is acquired, the service sends heartbeats to keep it. This method does not make the
+    /// instance participate in the election. When the attempt fails, the service retries on the election
+    /// interval only if <see cref="StartAsync"/> started the election (<see cref="LeaderElectionOptions.AutoStart"/>
+    /// is <c>true</c>); otherwise the instance stays idle until this method is called again.
+    /// </remarks>
     public async Task<bool> TryAcquireLeadershipAsync(CancellationToken cancellationToken = default)
     {
         EnterOperationOrThrow();
@@ -242,7 +262,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
-                return await TryAcquireLeadershipInternalAsync(cancellationToken);
+                LeadershipAcquisitionResult result = await TryAcquireLeadershipOnDemandAsync(cancellationToken);
+                return result.IsAcquired;
             }
             finally
             {
@@ -276,7 +297,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
-                LeadershipAcquisitionResult result = await TryAcquireLeadershipCoreAsync(cancellationToken);
+                LeadershipAcquisitionResult result = await TryAcquireLeadershipOnDemandAsync(cancellationToken);
 
                 // The shared core path reports every exception as Failed, so that the bool method and the
                 // timer keep swallowing errors. This method surfaces cancellation by the caller instead.
@@ -303,6 +324,11 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     /// </summary>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
+    /// <remarks>
+    /// After the release, the service retries acquisition on the election interval only if this instance
+    /// participates in the election (<see cref="LeaderElectionOptions.AutoStart"/> is <c>true</c> and
+    /// <see cref="StartAsync"/> was called).
+    /// </remarks>
     public async Task ReleaseLeadershipAsync(CancellationToken cancellationToken = default)
     {
         EnterOperationOrThrow();
@@ -323,7 +349,46 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
 
                 // Restart election timer
-                StartElectionTimer();
+                if (participating)
+                    StartElectionTimer();
+            }
+            finally
+            {
+                stateLock.Release();
+            }
+        }
+        finally
+        {
+            ExitOperation();
+        }
+    }
+
+    /// <summary>
+    /// Releases leadership if currently held by this instance and stops taking part in the election.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    /// <returns>A task that represents the asynchronous operation.</returns>
+    public async Task StepDownAsync(CancellationToken cancellationToken = default)
+    {
+        EnterOperationOrThrow();
+        try
+        {
+            await stateLock.WaitAsync(cancellationToken);
+            try
+            {
+                // Clear this first, so that a later loss or release does not restart the election timer
+                participating = false;
+
+                if (currentStatus.IsLeader)
+                {
+                    await provider.ReleaseLeadershipAsync(options.ElectionGroup, ParticipantId, cancellationToken);
+                    await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationToken);
+                }
+
+                await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
+                await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
+
+                logger.LogInformation("Participant {ParticipantId} stepped down from the election", ParticipantId);
             }
             finally
             {
@@ -359,15 +424,25 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         ThrowIfDisposed();
 
-        // If already leader, return immediately
-        if (currentStatus.IsLeader)
-            return;
-
-        // Wait for leadership acquisition event using the async enumerable API
-        await foreach (LeadershipChangedEventArgs e in GetLeadershipChangesAsync(cancellationToken))
+        // Subscribe before checking the current state, so that a change between the check
+        // and the subscription is not missed (issue #165).
+        Channel<LeadershipChangedEventArgs> subscriberChannel = RegisterSubscriber();
+        try
         {
-            if (e.BecameLeader)
+            // If already leader, return immediately
+            if (currentStatus.IsLeader)
                 return;
+
+            // Wait for leadership acquisition event
+            await foreach (LeadershipChangedEventArgs e in subscriberChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (e.BecameLeader)
+                    return;
+            }
+        }
+        finally
+        {
+            UnregisterSubscriber(subscriberChannel);
         }
     }
 
@@ -383,18 +458,28 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         ThrowIfDisposed();
 
-        // Check if a leader is already elected
-        LeaderInfo? currentLeader = await GetCurrentLeaderAsync(cancellationToken);
-        if (currentLeader != null)
-            return currentLeader;
-
-        // Wait for any leadership change event that results in a leader being elected
-        await foreach (LeadershipChangedEventArgs _ in GetLeadershipChangesAsync(cancellationToken))
+        // Subscribe before checking the current state, so that a change between the check
+        // and the subscription is not missed (issue #165).
+        Channel<LeadershipChangedEventArgs> subscriberChannel = RegisterSubscriber();
+        try
         {
-            // After each event, check if a leader is now elected
-            LeaderInfo? leader = await GetCurrentLeaderAsync(cancellationToken);
-            if (leader != null)
-                return leader;
+            // Check if a leader is already elected
+            LeaderInfo? currentLeader = await GetCurrentLeaderAsync(cancellationToken);
+            if (currentLeader != null)
+                return currentLeader;
+
+            // Wait for any leadership change event that results in a leader being elected
+            await foreach (LeadershipChangedEventArgs _ in subscriberChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                // After each event, check if a leader is now elected
+                LeaderInfo? leader = await GetCurrentLeaderAsync(cancellationToken);
+                if (leader != null)
+                    return leader;
+            }
+        }
+        finally
+        {
+            UnregisterSubscriber(subscriberChannel);
         }
 
         throw new OperationCanceledException(cancellationToken);
@@ -565,6 +650,25 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     }
 
     /// <summary>
+    /// The acquisition attempt shared by the public methods <see cref="TryAcquireLeadershipAsync"/> and
+    /// <see cref="TryAcquireLeadershipWithResultAsync"/>, so that both have the same side effects.
+    /// Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private async Task<LeadershipAcquisitionResult> TryAcquireLeadershipOnDemandAsync(CancellationToken cancellationToken)
+    {
+        LeadershipAcquisitionResult result = await TryAcquireLeadershipCoreAsync(cancellationToken);
+
+        // Keep retrying only while this instance participates in the election.
+        // Do not reset an election timer that is already running.
+        if (!result.IsAcquired && participating && electionTimer == null)
+        {
+            StartElectionTimer();
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// The single implementation of a leadership acquisition attempt, shared by both public acquire methods,
     /// the initial attempt in <see cref="StartElectionProcessAsync"/> and the election timer.
     /// All side effects of a successful acquisition happen here. Must be called while holding <see cref="stateLock"/>.
@@ -713,9 +817,10 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
                     await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationTokenSource.Token);
 
-                    // Stop heartbeat timer and start election timer
+                    // Stop heartbeat timer, and start election timer if this instance participates
                     await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-                    StartElectionTimer();
+                    if (participating)
+                        StartElectionTimer();
                 }
                 else if (options.EnableDetailedLogging)
                 {
@@ -759,6 +864,13 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                     return;
 
                 if (currentStatus.IsLeader)
+                {
+                    return;
+                }
+
+                // The election timer was stopped (for example by StepDownAsync) while this callback
+                // waited for the lock. Do not run an election tick for a stopped timer.
+                if (electionTimer is null)
                 {
                     return;
                 }
@@ -877,18 +989,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         ThrowIfDisposed();
 
-        // Create a dedicated channel for this subscriber
-        var subscriberChannel = Channel.CreateUnbounded<LeadershipChangedEventArgs>(new UnboundedChannelOptions
-        {
-            SingleWriter = true,
-            SingleReader = true
-        });
-
-        // Register the subscriber channel
-        lock (subscriberLock)
-        {
-            subscriberChannels.Add(subscriberChannel);
-        }
+        Channel<LeadershipChangedEventArgs> subscriberChannel = RegisterSubscriber();
 
         // Signal that the subscriber is now registered
         subscriberRegistered?.TrySetResult();
@@ -916,12 +1017,39 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
         }
         finally
         {
-            // Unregister and complete the subscriber channel
-            lock (subscriberLock)
-            {
-                subscriberChannels.Remove(subscriberChannel);
-            }
-            subscriberChannel.Writer.TryComplete();
+            UnregisterSubscriber(subscriberChannel);
         }
+    }
+
+    /// <summary>
+    /// Creates a dedicated channel for a subscriber and registers it, so that it receives every
+    /// leadership change event broadcast after this call returns.
+    /// </summary>
+    private Channel<LeadershipChangedEventArgs> RegisterSubscriber()
+    {
+        var subscriberChannel = Channel.CreateUnbounded<LeadershipChangedEventArgs>(new UnboundedChannelOptions
+        {
+            SingleWriter = true,
+            SingleReader = true
+        });
+
+        lock (subscriberLock)
+        {
+            subscriberChannels.Add(subscriberChannel);
+        }
+
+        return subscriberChannel;
+    }
+
+    /// <summary>
+    /// Unregisters and completes a subscriber channel created by <see cref="RegisterSubscriber"/>.
+    /// </summary>
+    private void UnregisterSubscriber(Channel<LeadershipChangedEventArgs> subscriberChannel)
+    {
+        lock (subscriberLock)
+        {
+            subscriberChannels.Remove(subscriberChannel);
+        }
+        subscriberChannel.Writer.TryComplete();
     }
 }
