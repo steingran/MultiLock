@@ -40,7 +40,7 @@ public class MultiInstanceLeaderElectionTests
                     options.ElectionGroup = "test-group";
                     options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
                     options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-                    options.AutoStart = false;
+                    options.AutoStart = true;
                 });
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 
@@ -175,7 +175,7 @@ public class MultiInstanceLeaderElectionTests
                     options.ElectionGroup = "failover-test";
                     options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
                     options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-                    options.AutoStart = false;
+                    options.AutoStart = true;
                 });
                 serviceCollection.AddSingleton<ILeaderElectionProvider, FileSystemLeaderElectionProvider>();
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
@@ -330,7 +330,7 @@ public class MultiInstanceLeaderElectionTests
                     options.ElectionGroup = "concurrent-test";
                     options.HeartbeatInterval = TimeSpan.FromMilliseconds(200);
                     options.ElectionInterval = TimeSpan.FromMilliseconds(100);
-                    options.AutoStart = false;
+                    options.AutoStart = true;
                 });
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 

@@ -17,20 +17,20 @@ public sealed class AzureBlobStorageLeaderElectionOptions
     public string ContainerName { get; set; } = "leader-election";
 
     /// <summary>
-    /// Gets or inits a value indicating whether to automatically create the container if it doesn't exist.
+    /// Gets or sets a value indicating whether to automatically create the container if it doesn't exist.
     /// Default is true.
     /// </summary>
-    public bool AutoCreateContainer { get; init; } = true;
+    public bool AutoCreateContainer { get; set; } = true;
 
     /// <summary>
-    /// Gets or inits the lease duration for blob leases.
+    /// Gets or sets the lease duration for blob leases.
     /// The lease is renewed on each heartbeat. The Azure Blob Storage provider uses this value instead of
     /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored by this provider.
     /// Should be at least 2 times <see cref="LeaderElectionOptions.HeartbeatInterval"/>.
     /// Must be between 15 and 60 seconds, or -1 for infinite.
     /// Default is 60 seconds.
     /// </summary>
-    public TimeSpan LeaseDuration { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// Validates the configuration options.

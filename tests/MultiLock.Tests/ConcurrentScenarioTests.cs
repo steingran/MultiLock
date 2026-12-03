@@ -36,7 +36,7 @@ public class ConcurrentScenarioTests
                 options.ElectionGroup = "high-concurrency-test";
                 options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
                 options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-                options.AutoStart = false;
+                options.AutoStart = true;
             });
             serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 

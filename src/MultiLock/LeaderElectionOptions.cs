@@ -83,6 +83,14 @@ public sealed class LeaderElectionOptions
     /// Gets or sets a value indicating whether to automatically start the election process
     /// when the service is started. Default is true.
     /// </summary>
+    /// <remarks>
+    /// When <c>true</c>, <see cref="ILeaderElectionService.StartAsync"/> makes this instance participate in the
+    /// election: it tries to acquire leadership and keeps trying on the <see cref="ElectionInterval"/>, also after
+    /// leadership is lost or released. When <c>false</c>, <see cref="ILeaderElectionService.StartAsync"/> does not
+    /// contact the provider and starts no timer. Leadership is then taken only when the application calls
+    /// <see cref="ILeaderElectionService.TryAcquireLeadershipAsync"/>. The service keeps that leadership with
+    /// heartbeats, but when it is lost or released the instance does not try again by itself.
+    /// </remarks>
     public bool AutoStart { get; set; } = true;
 
     /// <summary>

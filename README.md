@@ -26,15 +26,16 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 - **Consul: `SessionLockDelay` validation tightened.** The permitted maximum for `ConsulLeaderElectionOptions.SessionLockDelay` changed from **60 minutes** to **60 seconds**, matching Consul's own upper bound for session lock-delay. A value greater than 60 seconds now throws an `ArgumentException` at startup instead of being accepted.
 
   ```csharp
-  // ❌ Throws ArgumentException at startup (when the provider is constructed) —
-  //    the maximum is now 60 seconds, was previously 60 minutes:
-  var invalid = new ConsulLeaderElectionOptions { SessionLockDelay = TimeSpan.FromMinutes(5) };
+  builder.Services.AddConsulLeaderElection(options =>
+  {
+      // ❌ Throws ArgumentException at startup (when the provider is constructed) —
+      //    the maximum is now 60 seconds, was previously 60 minutes:
+      // options.SessionLockDelay = TimeSpan.FromMinutes(5);
 
-  // ✅ Valid — must be between 0 and 60 seconds (default is 15 seconds):
-  var valid = new ConsulLeaderElectionOptions { SessionLockDelay = TimeSpan.FromSeconds(15) };
+      // ✅ Valid — must be between 0 and 60 seconds (default is 15 seconds):
+      options.SessionLockDelay = TimeSpan.FromSeconds(15);
+  });
   ```
-
-  `SessionLockDelay` is an `init`-only property, so it is set through an object initializer (or configuration binding), not by reassignment.
 
   **Migration:** if you set `SessionLockDelay` above 60 seconds, lower it to 60 seconds or less. Configurations using the default (15 seconds) are unaffected.
 
@@ -613,6 +614,27 @@ builder.Services.AddZooKeeperLeaderElection(options =>
 3. **Heartbeat**: The leader sends periodic heartbeats to maintain leadership
 4. **Failover**: If the leader fails, a new election occurs automatically
 
+### Releasing Leadership and Stepping Down
+
+- `ReleaseLeadershipAsync()` releases leadership, and the instance stays in the election. With `AutoStart = true` the instance can take leadership again on the next election attempt.
+- `StepDownAsync()` releases leadership and the instance leaves the election. It stays idle until you call `TryAcquireLeadershipAsync()` (one attempt) or `StartAsync()` with `AutoStart = true`.
+
+To run a job on exactly one instance ("take the lock, do the work, release"):
+
+```csharp
+if (await leaderElection.TryAcquireLeadershipAsync(cancellationToken))
+{
+    try
+    {
+        await DoWorkAsync(cancellationToken);
+    }
+    finally
+    {
+        await leaderElection.StepDownAsync(cancellationToken);
+    }
+}
+```
+
 ### Leadership Change Events
 
 The service provides an AsyncEnumerable API for observing leadership changes:
@@ -623,10 +645,31 @@ The service provides an AsyncEnumerable API for observing leadership changes:
 
 Use `GetLeadershipChangesAsync()` to subscribe to these events and optionally filter by event type using `LeadershipEventType` flags.
 
+### Acquiring Leadership on Demand
+
+`TryAcquireLeadershipAsync()` returns `false` both when another instance is the leader and when the provider fails (it logs the error). To tell these cases apart, use `TryAcquireLeadershipWithResultAsync()`. It returns a `LeadershipAcquisitionResult` whose `Status` is `Acquired`, `HeldByOther` or `Failed`. When the status is `Failed`, `Error` holds the provider exception. Cancellation still throws `OperationCanceledException`.
+
+```csharp
+LeadershipAcquisitionResult result = await _leaderElection.TryAcquireLeadershipWithResultAsync(cancellationToken);
+
+switch (result.Status)
+{
+    case LeadershipAcquisitionStatus.Acquired:
+        await DoLeaderWork(cancellationToken);
+        break;
+    case LeadershipAcquisitionStatus.HeldByOther:
+        _logger.LogInformation("Leader is {LeaderId}", result.CurrentLeader?.LeaderId);
+        break;
+    case LeadershipAcquisitionStatus.Failed:
+        // The lock backend is unavailable. Here we choose to fail open and run the work anyway.
+        _logger.LogWarning(result.Error, "Could not reach the lock backend; running the work anyway");
+        await DoLeaderWork(cancellationToken);
+        break;
+}
+```
+
 ### Configuration Options
 
-- **ElectionGroup**: Logical group name for the election (multiple services can have different groups)
-- **ParticipantId**: Unique identifier for this instance (auto-generated if not specified)
 | Option | Description | Default |
 |--------|-------------|---------|
 | `ElectionGroup` | Logical group name for the election (multiple services can have different groups) | `"default"` |
@@ -634,7 +677,7 @@ Use `GetLeadershipChangesAsync()` to subscribe to these events and optionally fi
 | `HeartbeatInterval` | How often the leader sends heartbeats | 10 seconds |
 | `LockTimeout` | Lease expiry: how long after the last heartbeat the leader is considered expired, so another participant can take over. It is not a time to wait for a lock. | 30 seconds |
 | `ElectionInterval` | How often followers attempt to become leader | 10 seconds |
-| `AutoStart` | Whether to automatically start the election process | `true` |
+| `AutoStart` | Whether to automatically start the election process when the service starts. When `false`, the service does not try to acquire leadership by itself. Call `TryAcquireLeadershipAsync()` to take leadership; the service keeps it with heartbeats, but does not try again by itself after leadership is lost or released. | `true` |
 | `HeartbeatTimeout` | **Obsolete.** Has no effect. Use `LockTimeout`. | 90 seconds |
 
 **Rule: the expiry must be at least 2× the heartbeat interval.** The service throws an `ArgumentException` at startup when `LockTimeout` is less than or equal to `HeartbeatInterval`, because then another participant can take over from a healthy leader before its next heartbeat. It logs a warning when `LockTimeout` is less than 2× `HeartbeatInterval`. The defaults (10 seconds and 30 seconds) give 3 heartbeats before the leader expires.
