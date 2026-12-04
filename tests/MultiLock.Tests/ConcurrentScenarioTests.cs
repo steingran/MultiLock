@@ -35,7 +35,6 @@ public class ConcurrentScenarioTests
                 options.ParticipantId = $"participant-{index}";
                 options.ElectionGroup = "high-concurrency-test";
                 options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-                options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
                 options.ElectionInterval = TimeSpan.FromMilliseconds(50);
                 options.AutoStart = true;
             });

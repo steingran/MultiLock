@@ -148,8 +148,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddLeaderElection<InMemoryLeaderElectionProvider>(options =>
 {
     options.ElectionGroup = "my-service";
-    options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-    options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+    options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+    options.LockTimeout = TimeSpan.FromSeconds(30);
 });
 
 var app = builder.Build();
@@ -477,8 +477,8 @@ builder.Services.AddSqlServerLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+        options.LockTimeout = TimeSpan.FromSeconds(30);
     });
 ```
 
@@ -490,8 +490,8 @@ builder.Services.AddPostgreSQLLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+        options.LockTimeout = TimeSpan.FromSeconds(30);
     });
 ```
 
@@ -505,8 +505,7 @@ builder.Services.AddRedisLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -522,12 +521,11 @@ builder.Services.AddRedisLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
-`LeaseDuration` is the TTL applied to the Redis leader key on both initial acquire and each heartbeat renewal. It should be larger than `HeartbeatInterval` (ideally 2–3× to tolerate missed renewals) and larger than `HeartbeatTimeout`. The default is 2 minutes.
+`LeaseDuration` is the TTL applied to the Redis leader key on both initial acquire and each heartbeat renewal. It should be at least 2× `HeartbeatInterval` (ideally 3× or more) to tolerate missed renewals. The default is 2 minutes.
 
 The Redis provider uses `LeaseDuration` in place of `LeaderElectionOptions.LockTimeout`; `LockTimeout` has no effect on this provider.
 
@@ -539,8 +537,7 @@ builder.Services.AddAzureBlobStorageLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -552,8 +549,7 @@ builder.Services.AddConsulLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -565,8 +561,7 @@ builder.Services.AddZooKeeperLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -586,7 +581,7 @@ builder.Services.AddPostgreSQLLeaderElection(options =>
     leaderElectionOptions.ElectionGroup = "my-service";
     leaderElectionOptions.ParticipantId = Environment.MachineName;
     leaderElectionOptions.HeartbeatInterval = TimeSpan.FromSeconds(15);
-    leaderElectionOptions.HeartbeatTimeout = TimeSpan.FromSeconds(45);
+    leaderElectionOptions.LockTimeout = TimeSpan.FromSeconds(45);
     leaderElectionOptions.EnableDetailedLogging = true;
 });
 ```
@@ -607,7 +602,6 @@ builder.Services.AddZooKeeperLeaderElection(options =>
     leaderElectionOptions.ElectionGroup = "my-service";
     leaderElectionOptions.ParticipantId = $"{Environment.MachineName}-{Environment.ProcessId}";
     leaderElectionOptions.HeartbeatInterval = TimeSpan.FromSeconds(10);
-    leaderElectionOptions.HeartbeatTimeout = TimeSpan.FromSeconds(30);
 });
 ```
 
@@ -676,13 +670,26 @@ switch (result.Status)
 
 ### Configuration Options
 
-- **ElectionGroup**: Logical group name for the election (multiple services can have different groups)
-- **ParticipantId**: Unique identifier for this instance (auto-generated if not specified)
-- **HeartbeatInterval**: How often the leader sends heartbeats
-- **HeartbeatTimeout**: How long to wait before considering a leader dead
-- **ElectionInterval**: How often followers attempt to become leader
-- **LockTimeout**: Maximum time to hold a lock during election. **Note:** the Redis provider ignores this value and uses `RedisLeaderElectionOptions.LeaseDuration` instead.
-- **AutoStart**: Whether to automatically start the election process when the service starts (default `true`). When `false`, the service does not try to acquire leadership by itself. Call `TryAcquireLeadershipAsync()` to take leadership; the service keeps it with heartbeats, but does not try again by itself after leadership is lost or released.
+| Option | Description | Default |
+|--------|-------------|---------|
+| `ElectionGroup` | Logical group name for the election (multiple services can have different groups) | `"default"` |
+| `ParticipantId` | Unique identifier for this instance | Auto-generated |
+| `HeartbeatInterval` | How often the leader sends heartbeats | 10 seconds |
+| `LockTimeout` | Lease expiry: how long after the last heartbeat the leader is considered expired, so another participant can take over. It is not a time to wait for a lock. | 30 seconds |
+| `ElectionInterval` | How often followers attempt to become leader | 10 seconds |
+| `AutoStart` | Whether to automatically start the election process when the service starts. When `false`, the service does not try to acquire leadership by itself. Call `TryAcquireLeadershipAsync()` to take leadership; the service keeps it with heartbeats, but does not try again by itself after leadership is lost or released. | `true` |
+| `HeartbeatTimeout` | **Obsolete.** Has no effect. Use `LockTimeout`. | 90 seconds |
+
+**Rule: the expiry must be at least 2× the heartbeat interval.** The service throws an `ArgumentException` at startup when `LockTimeout` is less than or equal to `HeartbeatInterval`, because then another participant can take over from a healthy leader before its next heartbeat. It logs a warning when `LockTimeout` is less than 2× `HeartbeatInterval`. The defaults (10 seconds and 30 seconds) give 3 heartbeats before the leader expires.
+
+`LockTimeout` is used as the expiry by the In-Memory, File System, SQL Server and PostgreSQL providers. The other providers ignore it and use their own setting, which is renewed on each heartbeat and should also be at least 2× `HeartbeatInterval`:
+
+| Provider | Setting used instead of `LockTimeout` | Default |
+|----------|---------------------------------------|---------|
+| Redis | `RedisLeaderElectionOptions.LeaseDuration` | 2 minutes |
+| Azure Blob Storage | `AzureBlobStorageLeaderElectionOptions.LeaseDuration` | 60 seconds |
+| Consul | `ConsulLeaderElectionOptions.SessionTtl` | 60 seconds |
+| ZooKeeper | `ZooKeeperLeaderElectionOptions.SessionTimeout` (session liveness) | 30 seconds |
 
 ## Distributed Semaphores
 

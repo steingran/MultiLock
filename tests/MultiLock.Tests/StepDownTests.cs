@@ -179,7 +179,6 @@ public class StepDownTests
         {
             ElectionGroup = ElectionGroupName,
             HeartbeatInterval = TimeSpan.FromMilliseconds(100),
-            HeartbeatTimeout = TimeSpan.FromMilliseconds(300),
             ElectionInterval = ElectionInterval,
             AutoStart = autoStart
         };

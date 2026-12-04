@@ -228,7 +228,7 @@ public class TryAcquireLeadershipWithResultTests
         {
             ElectionGroup = "acquire-result-tests",
             HeartbeatInterval = TimeSpan.FromMinutes(5),
-            HeartbeatTimeout = TimeSpan.FromMinutes(15),
+            LockTimeout = TimeSpan.FromMinutes(15),
             ElectionInterval = TimeSpan.FromMinutes(5),
             AutoStart = false
         };

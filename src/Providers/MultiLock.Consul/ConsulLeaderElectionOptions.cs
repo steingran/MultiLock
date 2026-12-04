@@ -30,6 +30,9 @@ public sealed class ConsulLeaderElectionOptions
 
     /// <summary>
     /// Gets or sets the session TTL for Consul sessions.
+    /// The session is renewed on each heartbeat. The Consul provider uses this value instead of
+    /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored by this provider.
+    /// Should be at least 2 times <see cref="LeaderElectionOptions.HeartbeatInterval"/>.
     /// Default is 60 seconds.
     /// </summary>
     public TimeSpan SessionTtl { get; set; } = TimeSpan.FromSeconds(60);

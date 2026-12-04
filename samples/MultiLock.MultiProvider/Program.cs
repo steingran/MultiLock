@@ -67,7 +67,7 @@ static IHost CreateInMemoryHost()
     {
         options.ElectionGroup = "multi-provider-demo";
         options.HeartbeatInterval = TimeSpan.FromSeconds(5);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(15);
+        options.LockTimeout = TimeSpan.FromSeconds(15);
         options.ElectionInterval = TimeSpan.FromSeconds(2);
         options.EnableDetailedLogging = false;
     });
@@ -91,7 +91,7 @@ static IHost CreateFileSystemHost()
         {
             options.ElectionGroup = "multi-provider-demo-fs";
             options.HeartbeatInterval = TimeSpan.FromSeconds(5);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(15);
+            options.LockTimeout = TimeSpan.FromSeconds(15);
             options.ElectionInterval = TimeSpan.FromSeconds(2);
             options.EnableDetailedLogging = false;
         });

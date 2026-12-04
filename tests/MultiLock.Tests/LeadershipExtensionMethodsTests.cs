@@ -865,7 +865,6 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = true;
         });
@@ -880,7 +879,6 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-2";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = true;
         });
@@ -949,7 +947,6 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = true;
         });
@@ -964,7 +961,6 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-2";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = true;
         });
@@ -1045,7 +1041,6 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = true;
         });
@@ -1107,7 +1102,6 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             options.AutoStart = true;
         });

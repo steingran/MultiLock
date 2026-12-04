@@ -24,7 +24,6 @@ public class DisposalRaceConditionTests
         {
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
         });
 
@@ -57,7 +56,6 @@ public class DisposalRaceConditionTests
         {
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
         });
 
@@ -90,7 +88,6 @@ public class DisposalRaceConditionTests
         {
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
         });
 
         ServiceProvider serviceProvider = services.BuildServiceProvider();
@@ -128,7 +125,6 @@ public class DisposalRaceConditionTests
             {
                 options.ElectionGroup = $"test-group-{i1}";
                 options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-                options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
                 options.ElectionInterval = TimeSpan.FromMilliseconds(50);
             });
 
@@ -161,7 +157,6 @@ public class DisposalRaceConditionTests
         {
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
         });
 
@@ -193,7 +188,6 @@ public class DisposalRaceConditionTests
         {
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
         });
 
         ServiceProvider serviceProvider = services.BuildServiceProvider();
@@ -221,7 +215,6 @@ public class DisposalRaceConditionTests
         {
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
         });
 
@@ -258,7 +251,6 @@ public class DisposalRaceConditionTests
             {
                 options.ElectionGroup = $"test-group-{i1}";
                 options.HeartbeatInterval = TimeSpan.FromMilliseconds(50);
-                options.HeartbeatTimeout = TimeSpan.FromMilliseconds(150);
             });
 
             ServiceProvider serviceProvider = services.BuildServiceProvider();

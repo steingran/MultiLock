@@ -229,7 +229,7 @@ public class StopDisposeRaceTests
         {
             ElectionGroup = "stop-dispose-race",
             HeartbeatInterval = heartbeat,
-            HeartbeatTimeout = heartbeat * 3,
+            LockTimeout = heartbeat * 3,
             ElectionInterval = TimeSpan.FromMinutes(5),
             AutoStart = false
         };

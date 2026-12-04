@@ -267,7 +267,6 @@ public class AutoStartTests
         {
             ElectionGroup = "auto-start",
             HeartbeatInterval = Interval,
-            HeartbeatTimeout = Interval * 5,
             ElectionInterval = Interval,
             AutoStart = autoStart
         };
