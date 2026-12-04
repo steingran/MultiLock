@@ -516,12 +516,25 @@ public class KeyedLeaderElectionTests
             .Build();
     }
 
+    /// <summary>
+    /// Fast election and heartbeat, but a long lock timeout. The shared-backend tests check that the
+    /// other instance does NOT take over an election that is still led, and they hand over leadership
+    /// only by releasing it (StopAsync or StepDownAsync), never by letting the lock expire. With the
+    /// 300 ms lock timeout of <see cref="FastTimings"/>, a heartbeat delayed by a busy machine let the
+    /// other instance take over a healthy leader's election, and those checks failed.
+    /// </summary>
+    private static void SharedBackendTimings(LeaderElectionOptions options)
+    {
+        FastTimings(options);
+        options.LockTimeout = TimeSpan.FromSeconds(10);
+    }
+
     private static IHost BuildSharedBackendHost(ILeaderElectionProvider backend)
     {
         return BuildHost(services =>
         {
-            services.AddKeyedLeaderElection("scheduler", _ => new NonDisposingProvider(backend), FastTimings);
-            services.AddKeyedLeaderElection("cleanup", _ => new NonDisposingProvider(backend), FastTimings);
+            services.AddKeyedLeaderElection("scheduler", _ => new NonDisposingProvider(backend), SharedBackendTimings);
+            services.AddKeyedLeaderElection("cleanup", _ => new NonDisposingProvider(backend), SharedBackendTimings);
         });
     }
 
