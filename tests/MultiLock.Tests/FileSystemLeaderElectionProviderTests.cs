@@ -30,9 +30,57 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
             Directory.Delete(directoryPath, true);
     }
 
-    private FileSystemLeaderElectionProvider CreateProvider() =>
+    private FileSystemLeaderElectionProvider CreateProvider(ILogger<FileSystemLeaderElectionProvider>? logger = null) =>
         new(Options.Create(new FileSystemLeaderElectionOptions { DirectoryPath = directoryPath }),
-            loggerFactory.CreateLogger<FileSystemLeaderElectionProvider>());
+            logger ?? loggerFactory.CreateLogger<FileSystemLeaderElectionProvider>());
+
+    [Fact]
+    public async Task ReleaseLeadershipAsync_WhenDeleteFailsTwice_ShouldRetryAndDeleteTheFile()
+    {
+        // Arrange - the first two deletes fail as if another process had the file open
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        int attempts = 0;
+        leader.DeleteFile = path =>
+        {
+            if (++attempts <= 2)
+                throw new IOException("The file is in use.");
+            File.Delete(path);
+        };
+
+        // Act
+        await leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
+
+        // Assert
+        attempts.ShouldBe(3);
+        File.Exists(leaderFilePath).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ReleaseLeadershipAsync_WhenDeleteKeepsFailing_ShouldGiveUpAndLogWarning()
+    {
+        // Arrange - every delete fails
+        var logger = new CapturingLogger();
+        using FileSystemLeaderElectionProvider leader = CreateProvider(logger);
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        int attempts = 0;
+        leader.DeleteFile = _ =>
+        {
+            attempts++;
+            throw new IOException("The file is in use.");
+        };
+
+        // Act - the release does not throw
+        await leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
+
+        // Assert - the file stays until the lock times out, and the failure is logged as a warning
+        attempts.ShouldBe(10);
+        File.Exists(leaderFilePath).ShouldBeTrue();
+        (await leader.IsLeaderAsync(ElectionGroup, "leader")).ShouldBeTrue();
+        logger.Entries.ShouldContain(e => e.Level == LogLevel.Warning && e.Message.Contains("Could not delete leader file"));
+    }
 
     [Fact]
     public async Task ReleaseLeadershipAsync_WhileOtherParticipantsReadTheFile_ShouldDeleteIt()
@@ -121,4 +169,37 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
                 }
             }
         }, CancellationToken.None);
+
+    private sealed class CapturingLogger : ILogger<FileSystemLeaderElectionProvider>
+    {
+        private readonly List<(LogLevel Level, string Message)> entries = [];
+
+        public IReadOnlyList<(LogLevel Level, string Message)> Entries
+        {
+            get
+            {
+                lock (entries)
+                {
+                    return entries.ToList();
+                }
+            }
+        }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            lock (entries)
+            {
+                entries.Add((logLevel, formatter(state, exception)));
+            }
+        }
+    }
 }

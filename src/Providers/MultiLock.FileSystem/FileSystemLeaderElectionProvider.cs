@@ -22,6 +22,12 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     private volatile bool isDisposed;
 
     /// <summary>
+    /// Deletes a file. Tests replace it to make the delete fail, which on Linux does not happen
+    /// when another process has the file open.
+    /// </summary>
+    internal Action<string> DeleteFile { get; set; } = File.Delete;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemLeaderElectionProvider"/> class.
     /// </summary>
     /// <param name="options">The file system options.</param>
@@ -382,13 +388,13 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     /// way that does not allow deletion.
     /// </summary>
     /// <returns><c>true</c> if the file was deleted; <c>false</c> if it was still locked after the last attempt.</returns>
-    private static async Task<bool> TryDeleteLeaderFileAsync(string filePath, CancellationToken cancellationToken)
+    private async Task<bool> TryDeleteLeaderFileAsync(string filePath, CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                File.Delete(filePath);
+                DeleteFile(filePath);
                 return true;
             }
             catch (IOException) when (attempt < DeleteAttempts)
