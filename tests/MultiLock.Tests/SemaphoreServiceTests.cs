@@ -544,7 +544,12 @@ public class SemaphoreServiceTests : IAsyncLifetime
             MaxCount = 1,
             AutoStart = true,
             HeartbeatInterval = TimeSpan.FromMilliseconds(50),
-            HeartbeatTimeout = TimeSpan.FromMilliseconds(250),
+            // Providers expire every holder using the caller's slot timeout (HeartbeatTimeout), not
+            // the timeout the holder acquired with. "other-holder" never heartbeats, so with a short
+            // timeout here it would count as dead as soon as that much time had passed since it
+            // acquired, and on a loaded machine the acquisition timer would take its slot before
+            // the IsHolding.ShouldBeFalse() check below. Keep it far longer than the test runs.
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
             AcquisitionInterval = TimeSpan.FromMilliseconds(50)
         };
         service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
