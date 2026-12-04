@@ -492,6 +492,70 @@ public class RedisIntegrationTests : IAsyncLifetime
         await provider.ReleaseLeadershipAsync("ttl-group", "participant-1");
     }
 
+    [Fact]
+    public async Task KeyedElections_WithRedis_ShouldElectIndependently()
+    {
+        // Arrange
+        if (!await IsRedisAvailableAsync())
+            Assert.Fail("Redis is not available");
+
+        host1 = CreateKeyedHost("participant-1");
+        host2 = CreateKeyedHost("participant-2");
+
+        ILeaderElectionService scheduler1 = host1.Services.GetRequiredKeyedService<ILeaderElectionService>("scheduler");
+        ILeaderElectionService cleanup1 = host1.Services.GetRequiredKeyedService<ILeaderElectionService>("cleanup");
+        ILeaderElectionService scheduler2 = host2.Services.GetRequiredKeyedService<ILeaderElectionService>("scheduler");
+        ILeaderElectionService cleanup2 = host2.Services.GetRequiredKeyedService<ILeaderElectionService>("cleanup");
+
+        // Act: host 1 starts first and leads both elections.
+        await host1.StartAsync();
+        await TestHelpers.WaitForConditionAsync(
+            () => scheduler1.IsLeader && cleanup1.IsLeader,
+            TimeSpan.FromSeconds(10),
+            CancellationToken.None);
+
+        await host2.StartAsync();
+
+        // Host 1 leaves only the "cleanup" election.
+        await cleanup1.StopAsync();
+
+        // Assert: host 2 takes over "cleanup", and "scheduler" stays with host 1.
+        await TestHelpers.WaitForConditionAsync(() => cleanup2.IsLeader, TimeSpan.FromSeconds(10), CancellationToken.None);
+        scheduler1.IsLeader.ShouldBeTrue();
+        scheduler2.IsLeader.ShouldBeFalse();
+
+        LeaderInfo? schedulerLeader = await scheduler2.GetCurrentLeaderAsync();
+        schedulerLeader.ShouldNotBeNull();
+        schedulerLeader.LeaderId.ShouldBe("participant-1-scheduler");
+    }
+
+    private IHost CreateKeyedHost(string participantId)
+    {
+        return Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddLogging(builder => builder.AddConsole().SetMinimumLevel(LogLevel.Warning));
+                foreach (string name in new[] { "scheduler", "cleanup" })
+                {
+                    services.AddKeyedRedisLeaderElection(
+                        name,
+                        options =>
+                        {
+                            options.ConnectionString = "localhost:6379";
+                            options.KeyPrefix = keyPrefix;
+                        },
+                        options =>
+                        {
+                            options.ParticipantId = $"{participantId}-{name}";
+                            options.HeartbeatInterval = TimeSpan.FromMilliseconds(200);
+                            options.LockTimeout = TimeSpan.FromSeconds(1);
+                            options.ElectionInterval = TimeSpan.FromMilliseconds(200);
+                        });
+                }
+            })
+            .Build();
+    }
+
     private static IHost CreateHost(string participantId)
     {
         return Host.CreateDefaultBuilder()

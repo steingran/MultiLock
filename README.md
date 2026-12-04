@@ -224,6 +224,44 @@ public class MyBackgroundService : BackgroundService
 }
 ```
 
+## Multiple Elections
+
+An application can take part in more than one election, for example one for a scheduler and one for a cleanup job, each with its own leader. Register each election with a unique name by using the `AddKeyed...LeaderElection` methods, and inject it with `[FromKeyedServices(name)]`:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlLeaderElection("scheduler", connectionString);
+builder.Services.AddKeyedPostgreSqlLeaderElection("cleanup", connectionString, options =>
+{
+    options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+    options.LockTimeout = TimeSpan.FromSeconds(30);
+});
+
+public class CleanupJob : BackgroundService
+{
+    private readonly ILeaderElectionService _election;
+
+    public CleanupJob([FromKeyedServices("cleanup")] ILeaderElectionService election)
+    {
+        _election = election;
+    }
+
+    // ...
+}
+```
+
+Each named election:
+
+- has its own `ILeaderElectionService`, provider instance, provider options and `LeaderElectionOptions` (a named options instance, so `IOptionsMonitor<LeaderElectionOptions>.Get(name)` returns them),
+- runs as its own hosted service,
+- uses its name as the `ElectionGroup`, unless you set `ElectionGroup` in the options,
+- is controlled on its own: `AutoStart = false`, `StepDownAsync` and `TryAcquireLeadershipWithResultAsync` affect only that election.
+
+Every provider has `AddKeyed...LeaderElection` methods (`AddKeyedInMemoryLeaderElection`, `AddKeyedRedisLeaderElection`, `AddKeyedSqlServerLeaderElection` and so on). To use your own provider, call `AddKeyedLeaderElection<TProvider>(name)` or `AddKeyedLeaderElection(name, serviceProvider => ...)`.
+
+You can use one unkeyed election (`AddXxxLeaderElection`, injected as plain `ILeaderElectionService`) together with any number of named elections. Options for the unkeyed election do not apply to the named elections.
+
+> **Note:** Only one unkeyed election can be registered. A second `AddLeaderElection` or `AddXxxLeaderElection` call throws an `InvalidOperationException`. A second named election with the same name also throws.
+
 ## AsyncEnumerable API
 
 The leader election service provides a modern AsyncEnumerable API for consuming leadership change events:

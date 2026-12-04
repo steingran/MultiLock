@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace MultiLock.Consul;
 
@@ -67,6 +68,99 @@ public static class ConsulServiceCollectionExtensions
                 options.Token = token;
             },
             configureLeaderElectionOptions);
+    }
+
+    // Keyed Leader Election Methods
+
+    /// <summary>
+    /// Adds a named (keyed) Consul leader election to the dependency injection container.
+    /// Use this to take part in more than one election from the same application.
+    /// Each named election gets its own provider, its own provider options and its own leader election options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the Consul options of this election.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedConsulLeaderElection(
+        this IServiceCollection services,
+        string name,
+        Action<ConsulLeaderElectionOptions> configureOptions,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedLeaderElection(
+            name,
+            serviceProvider => CreateKeyedLeaderElectionProvider(serviceProvider, name),
+            configureLeaderElectionOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) Consul leader election to the dependency injection container with address.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="address">The Consul server address.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedConsulLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string address,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedConsulLeaderElection(
+            name,
+            options => options.Address = address,
+            configureLeaderElectionOptions);
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) Consul leader election to the dependency injection container with address and token.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="address">The Consul server address.</param>
+    /// <param name="token">The ACL token for authentication.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedConsulLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string address,
+        string token,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedConsulLeaderElection(
+            name,
+            options =>
+            {
+                options.Address = address;
+                options.Token = token;
+            },
+            configureLeaderElectionOptions);
+    }
+
+    private static ConsulLeaderElectionProvider CreateKeyedLeaderElectionProvider(IServiceProvider serviceProvider, string name)
+    {
+        ConsulLeaderElectionOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<ConsulLeaderElectionOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<ConsulLeaderElectionProvider>(serviceProvider, Options.Create(options));
     }
 
     // Semaphore Methods
