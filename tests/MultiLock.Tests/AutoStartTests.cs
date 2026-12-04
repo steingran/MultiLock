@@ -207,6 +207,27 @@ public class AutoStartTests
     }
 
     [Fact]
+    public async Task TryAcquireLeadershipWithResultAsync_RefusedWhileParticipatingLeader_StartsElectionTimer()
+    {
+        // Arrange: a participating leader has no election timer running.
+        var provider = new CountingProvider { AcquireSucceeds = true };
+        await using LeaderElectionService service = CreateService(provider, autoStart: true);
+        await service.StartAsync();
+        service.IsLeader.ShouldBeTrue();
+        provider.AcquireSucceeds = false;
+
+        // Act
+        LeadershipAcquisitionResult result = await service.TryAcquireLeadershipWithResultAsync();
+        int countAfterAttempt = provider.AcquireCount;
+
+        // Assert: the instance is no longer leader and keeps retrying on the election interval.
+        result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
+        service.IsLeader.ShouldBeFalse();
+        await TestHelpers.WaitForConditionAsync(
+            () => provider.AcquireCount >= countAfterAttempt + 3, TimeSpan.FromSeconds(5), CancellationToken.None);
+    }
+
+    [Fact]
     public async Task ReleaseLeadershipAsync_WithAutoStartFalse_DoesNotRejoinElection()
     {
         // Arrange
