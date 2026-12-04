@@ -209,16 +209,17 @@ public class LeadershipExtensionMethodsTests
     {
         // Arrange
         ServiceProvider services = TestHelpers.CreateLeaderElectionService("test-participant");
-        ILeaderElectionService service = services.GetRequiredService<ILeaderElectionService>();
+        var service = (LeaderElectionService)services.GetRequiredService<ILeaderElectionService>();
         var events = new List<LeadershipChangedEventArgs>();
         object eventsLock = new();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var subscriberRegistered = new TaskCompletionSource();
 
         // Act - Start listening BEFORE starting service
         CancellationToken cancellationToken = cts.Token;
         var eventTask = Task.Run(async () =>
         {
-            await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsync(cancellationToken)
+            await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered)
                 .DistinctUntilChanged(cancellationToken))
             {
                 lock (eventsLock)
@@ -228,8 +229,11 @@ public class LeadershipExtensionMethodsTests
             }
         }, cancellationToken);
 
-        // Give the async enumerable consumer time to start
-        await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken);
+        // Wait for the subscriber to be registered. The subscription is only registered when the
+        // consumer first calls MoveNextAsync, and events broadcast before that are not delivered to it.
+        // A fixed delay is not enough: on a busy machine the consumer task can start after StartAsync
+        // has already broadcast the "became leader" event, and the test then times out waiting for it.
+        await subscriberRegistered.Task.WaitAsync(cancellationToken);
 
         await service.StartAsync(cancellationToken);
         await service.WaitForLeadershipAsync(cancellationToken);
