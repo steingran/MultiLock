@@ -56,12 +56,16 @@ public sealed class SqlServerLeaderElectionProvider : ILeaderElectionProvider
             string metadataJson = JsonSerializer.Serialize(metadata);
 
             // Try to acquire leadership using MERGE for atomic operation.
+            // HOLDLOCK keeps a key-range lock on the group until the statement ends. Without it,
+            // two participants can both find no row for a new group and both insert, and one of
+            // them then fails with a primary key violation. With it, the second participant waits,
+            // then finds the first one's row.
             // All timestamps come from the database clock, not the client clock, so that
             // participants whose clocks differ agree on when a lease has expired.
             string sql = $@"
                 DECLARE @Now DATETIMEOFFSET = TODATETIMEOFFSET(SYSUTCDATETIME(), 0);
 
-                MERGE [{options.SchemaName}].[{options.TableName}] AS target
+                MERGE [{options.SchemaName}].[{options.TableName}] WITH (HOLDLOCK) AS target
                 USING (SELECT @ElectionGroup AS ElectionGroup) AS source
                 ON target.ElectionGroup = source.ElectionGroup
                 WHEN MATCHED AND (target.LastHeartbeat < DATEADD(millisecond, -@LockTimeoutMs, @Now) OR target.LeaderId = @ParticipantId) THEN

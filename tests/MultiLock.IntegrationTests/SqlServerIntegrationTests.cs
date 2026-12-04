@@ -362,6 +362,129 @@ public class SqlServerIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ConcurrentAcquisition_WhenBlockedRowIsRolledBack_ShouldElectExactlyOneLeader()
+    {
+        // Another session inserts a row for the group and does not commit, so every participant
+        // waits on that row. When the row is rolled back, they all continue at once and find no
+        // row. Only one of them may insert; the others must see its row and lose, not fail with
+        // a primary key violation.
+        const int participantCount = 6;
+
+        string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+        SqlServerLeaderElectionOptions options = CreateOptions(tableName);
+        const string electionGroup = "blocked-group";
+
+        var providers = Enumerable.Range(0, participantCount)
+            .Select(_ => new SqlServerLeaderElectionProvider(Options.Create(options), logger))
+            .ToList();
+
+        try
+        {
+            foreach (SqlServerLeaderElectionProvider provider in providers)
+                (await provider.GetCurrentLeaderAsync("unused-group")).ShouldBeNull();
+
+            await using var blocker = new SqlConnection(connectionString);
+            await blocker.OpenAsync();
+            await using SqlTransaction transaction = (SqlTransaction)await blocker.BeginTransactionAsync();
+            int blockerSessionId;
+            await using (SqlCommand command = blocker.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = $@"
+                    INSERT INTO [dbo].[{tableName}] (ElectionGroup, LeaderId, LeadershipAcquiredAt, LastHeartbeat, Metadata)
+                    VALUES (@ElectionGroup, 'blocker', SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET(), NULL);
+                    SELECT @@SPID;";
+                command.Parameters.AddWithValue("@ElectionGroup", electionGroup);
+                blockerSessionId = Convert.ToInt32(await command.ExecuteScalarAsync());
+            }
+
+            // Act
+            Task<bool>[] attempts = providers.Select((provider, i) => Task.Run(() =>
+                provider.TryAcquireLeadershipAsync(
+                    electionGroup,
+                    $"participant-{i}",
+                    new Dictionary<string, string>(),
+                    TimeSpan.FromMinutes(5)))).ToArray();
+
+            // Wait until every participant is waiting on a lock, then remove the row.
+            await TestHelpers.WaitForConditionAsync(
+                async () => await CountBlockedSessionsAsync(blockerSessionId) >= participantCount,
+                TimeSpan.FromSeconds(30),
+                CancellationToken.None);
+            (await CountBlockedSessionsAsync(blockerSessionId)).ShouldBeGreaterThanOrEqualTo(participantCount);
+
+            await transaction.RollbackAsync();
+            bool[] results = await Task.WhenAll(attempts);
+
+            // Assert
+            results.Count(r => r).ShouldBe(1);
+        }
+        finally
+        {
+            foreach (SqlServerLeaderElectionProvider provider in providers)
+                provider.Dispose();
+
+            await DropTableAsync(tableName);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentAcquisition_OfNewGroup_ShouldElectExactlyOneLeader()
+    {
+        // Several participants that race for a group with no row yet must not all insert one:
+        // exactly one must win, and none must fail with a primary key violation.
+        const int iterations = 30;
+        const int participantCount = 12;
+
+        string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+        SqlServerLeaderElectionOptions options = CreateOptions(tableName);
+
+        var providers = Enumerable.Range(0, participantCount)
+            .Select(_ => new SqlServerLeaderElectionProvider(Options.Create(options), logger))
+            .ToList();
+
+        try
+        {
+            // Create the table first, so that the race is only about the row.
+            foreach (SqlServerLeaderElectionProvider provider in providers)
+                (await provider.GetCurrentLeaderAsync("unused-group")).ShouldBeNull();
+
+            for (int iteration = 0; iteration < iterations; iteration++)
+            {
+                string electionGroup = $"race-group-{iteration}";
+                using var ready = new CountdownEvent(participantCount);
+                using var start = new ManualResetEventSlim();
+
+                Task<bool>[] attempts = providers.Select((provider, i) => Task.Factory.StartNew(() =>
+                {
+                    ready.Signal();
+                    start.Wait();
+                    return provider.TryAcquireLeadershipAsync(
+                        electionGroup,
+                        $"participant-{i}",
+                        new Dictionary<string, string>(),
+                        TimeSpan.FromMinutes(5));
+                }, TaskCreationOptions.LongRunning).Unwrap()).ToArray();
+
+                // Start all participants at once, after every one of them is waiting.
+                ready.Wait();
+                start.Set();
+                bool[] results = await Task.WhenAll(attempts);
+
+                // Assert
+                results.Count(r => r).ShouldBe(1, $"iteration {iteration}");
+            }
+        }
+        finally
+        {
+            foreach (SqlServerLeaderElectionProvider provider in providers)
+                provider.Dispose();
+
+            await DropTableAsync(tableName);
+        }
+    }
+
+    [Fact]
     public async Task UpdateHeartbeat_AsLeader_ShouldSucceed()
     {
         // Arrange
@@ -597,6 +720,20 @@ public class SqlServerIntegrationTests : IAsyncLifetime
         command.Parameters.AddWithValue("@IndexName", indexName);
         command.Parameters.AddWithValue("@TableName", $"[dbo].[{tableName}]");
         return Convert.ToInt32(await command.ExecuteScalarAsync()) > 0;
+    }
+
+    private static async Task<int> CountBlockedSessionsAsync(int blockerSessionId)
+    {
+        // Counts sessions in this database that wait on a lock, other than the blocker itself.
+        // A participant may wait on the blocker or on another participant.
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using SqlCommand command = connection.CreateCommand();
+        command.CommandText = @"
+            SELECT COUNT(1) FROM sys.dm_exec_requests
+            WHERE database_id = DB_ID() AND blocking_session_id <> 0 AND session_id <> @BlockerSessionId";
+        command.Parameters.AddWithValue("@BlockerSessionId", blockerSessionId);
+        return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 
     private static async Task DropTableAsync(string tableName)
