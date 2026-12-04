@@ -11,6 +11,10 @@ namespace MultiLock.FileSystem;
 /// </summary>
 public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 {
+    // How long to keep trying to delete a locked leader file on release: 10 attempts, 25 ms apart.
+    private const int DeleteAttempts = 10;
+    private static readonly TimeSpan DeleteRetryDelay = TimeSpan.FromMilliseconds(25);
+
     private readonly FileSystemLeaderElectionOptions options;
     private readonly ILogger<FileSystemLeaderElectionProvider> logger;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
@@ -149,17 +153,16 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
                 if (leader?.LeaderId == participantId)
                 {
-                    try
+                    if (await TryDeleteLeaderFileAsync(filePath, cancellationToken))
                     {
-                        File.Delete(filePath);
                         logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
                             participantId, electionGroup);
                     }
-                    catch (IOException ex)
+                    else
                     {
-                        // File is locked by another process - this can happen during concurrent operations
-                        // Log as debug since this is not necessarily an error condition
-                        logger.LogDebug(ex, "Could not delete leader file for participant {ParticipantId} in group {ElectionGroup} - file is locked",
+                        // The file stays, so other participants can take over only when the lock times out.
+                        logger.LogWarning("Could not delete leader file for participant {ParticipantId} in group {ElectionGroup} - file is locked. " +
+                            "Other participants can take over when the lock times out",
                             participantId, electionGroup);
                     }
                 }
@@ -289,7 +292,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
             if (!File.Exists(filePath))
                 return false;
 
-            string content = await File.ReadAllTextAsync(filePath, cancellationToken);
+            string content = await ReadLeaderFileAsync(filePath, cancellationToken);
             LeaderFileContent? leader = JsonSerializer.Deserialize<LeaderFileContent>(content);
 
             return leader?.LeaderId == participantId;
@@ -375,17 +378,46 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     }
 
     /// <summary>
-    /// Reads the leader file content with FileShare.ReadWrite to allow reading even when the file is locked for writing.
+    /// Deletes the leader file. Retries for a short time if another process has the file open in a
+    /// way that does not allow deletion.
+    /// </summary>
+    /// <returns><c>true</c> if the file was deleted; <c>false</c> if it was still locked after the last attempt.</returns>
+    private static async Task<bool> TryDeleteLeaderFileAsync(string filePath, CancellationToken cancellationToken)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Delete(filePath);
+                return true;
+            }
+            catch (IOException) when (attempt < DeleteAttempts)
+            {
+                await Task.Delay(DeleteRetryDelay, cancellationToken);
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads the leader file content. The file is opened so that other processes can still write it
+    /// and delete it while it is being read.
     /// </summary>
     private static async Task<string> ReadLeaderFileAsync(string filePath, CancellationToken cancellationToken)
     {
-        // Use FileShare.ReadWrite to allow reading even when another process has the file open for writing
-        // This is necessary on Linux where file locking is more strict
+        // FileShare.ReadWrite allows reading even when another process has the file open for writing.
+        // This is necessary on Linux where file locking is more strict.
+        // FileShare.Delete lets the leader delete the file while another participant reads it. Without
+        // it, on Windows the release fails whenever another participant is reading the file, and the
+        // others must wait for the lock to time out.
         await using var fileStream = new FileStream(
             filePath,
             FileMode.Open,
             FileAccess.Read,
-            FileShare.ReadWrite);
+            FileShare.ReadWrite | FileShare.Delete);
         using var reader = new StreamReader(fileStream);
         return await reader.ReadToEndAsync(cancellationToken);
     }
