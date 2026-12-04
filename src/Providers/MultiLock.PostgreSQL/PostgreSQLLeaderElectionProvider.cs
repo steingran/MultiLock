@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace MultiLock.PostgreSQL;
 
@@ -53,21 +54,21 @@ public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
             await using var connection = new NpgsqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
-            DateTimeOffset expiryTime = now.Subtract(lockTimeout);
 
-            // Try to acquire leadership using INSERT ... ON CONFLICT for atomic operation
+            // Try to acquire leadership using INSERT ... ON CONFLICT for atomic operation.
+            // All timestamps come from the database clock (now()), not from this process, so the
+            // expiry check is correct even when the participants' clocks differ.
             string sql = $@"
                 INSERT INTO {options.SchemaName}.{options.TableName}
                     (election_group, leader_id, leadership_acquired_at, last_heartbeat, metadata)
-                VALUES (@ElectionGroup, @ParticipantId, @Now, @Now, @Metadata::jsonb)
+                VALUES (@ElectionGroup, @ParticipantId, now(), now(), @Metadata::jsonb)
                 ON CONFLICT (election_group) DO UPDATE SET
                     leader_id = @ParticipantId,
-                    leadership_acquired_at = @Now,
-                    last_heartbeat = @Now,
+                    leadership_acquired_at = now(),
+                    last_heartbeat = now(),
                     metadata = @Metadata::jsonb
-                WHERE {options.SchemaName}.{options.TableName}.last_heartbeat < @ExpiryTime
+                WHERE {options.SchemaName}.{options.TableName}.last_heartbeat < now() - @LockTimeout
                    OR {options.SchemaName}.{options.TableName}.leader_id = @ParticipantId
                 RETURNING CASE WHEN xmax = 0 THEN 1 ELSE 1 END;";
 
@@ -76,8 +77,7 @@ public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
 
             command.Parameters.AddWithValue("@ElectionGroup", electionGroup);
             command.Parameters.AddWithValue("@ParticipantId", participantId);
-            command.Parameters.AddWithValue("@Now", now);
-            command.Parameters.AddWithValue("@ExpiryTime", expiryTime);
+            command.Parameters.Add("@LockTimeout", NpgsqlDbType.Interval).Value = lockTimeout;
             command.Parameters.AddWithValue("@Metadata", metadataJson);
 
             object? result = await command.ExecuteScalarAsync(cancellationToken);
@@ -164,12 +164,12 @@ public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
             await using var connection = new NpgsqlConnection(options.ConnectionString);
             await connection.OpenAsync(cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
             string metadataJson = JsonSerializer.Serialize(metadata);
 
+            // Use the database clock so that all participants compare heartbeats against one clock.
             string sql = $@"
                 UPDATE {options.SchemaName}.{options.TableName}
-                SET last_heartbeat = @Now, metadata = @Metadata::jsonb
+                SET last_heartbeat = now(), metadata = @Metadata::jsonb
                 WHERE election_group = @ElectionGroup AND leader_id = @ParticipantId";
 
             await using var command = new NpgsqlCommand(sql, connection);
@@ -177,7 +177,6 @@ public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
 
             command.Parameters.AddWithValue("@ElectionGroup", electionGroup);
             command.Parameters.AddWithValue("@ParticipantId", participantId);
-            command.Parameters.AddWithValue("@Now", now);
             command.Parameters.AddWithValue("@Metadata", metadataJson);
 
             int rowsAffected = await command.ExecuteNonQueryAsync(cancellationToken);
@@ -344,19 +343,9 @@ public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
     {
         try
         {
-            await using var connection = new NpgsqlConnection(options.ConnectionString);
-            await connection.OpenAsync(cancellationToken);
-
-            // Create schema if it doesn't exist
-            string createSchemaSql = $@"CREATE SCHEMA IF NOT EXISTS {options.SchemaName};";
-
-            await using var schemaCommand = new NpgsqlCommand(createSchemaSql, connection);
-            schemaCommand.CommandTimeout = options.CommandTimeoutSeconds;
-
-            await schemaCommand.ExecuteNonQueryAsync(cancellationToken);
-
-            // Create table if it doesn't exist
             string sql = $@"
+                CREATE SCHEMA IF NOT EXISTS {options.SchemaName};
+
                 CREATE TABLE IF NOT EXISTS {options.SchemaName}.{options.TableName} (
                     election_group VARCHAR(255) PRIMARY KEY,
                     leader_id VARCHAR(255) NOT NULL,
@@ -368,10 +357,13 @@ public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
                 CREATE INDEX IF NOT EXISTS idx_{options.TableName}_last_heartbeat
                 ON {options.SchemaName}.{options.TableName} (last_heartbeat);";
 
-            await using var command = new NpgsqlCommand(sql, connection);
-            command.CommandTimeout = options.CommandTimeoutSeconds;
-
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            // Several instances can start at the same time, so the creation is serialized in the database.
+            await PostgreSqlTableInitializer.CreateIfNotExistsAsync(
+                options.ConnectionString,
+                options.SchemaName,
+                sql,
+                options.CommandTimeoutSeconds,
+                cancellationToken);
 
             logger.LogInformation("Leader election table {Schema}.{Table} created or verified",
                 options.SchemaName, options.TableName);

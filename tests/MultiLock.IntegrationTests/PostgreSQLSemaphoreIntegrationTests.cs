@@ -280,6 +280,101 @@ public class PostgreSqlSemaphoreIntegrationTests : IAsyncLifetime
         reportedCount.ShouldBe(maxCount);
     }
 
+    [Fact]
+    public async Task TryAcquireAsync_AfterSlotTimeoutExpires_ShouldFreeSlot()
+    {
+        // Arrange
+        var options = CreateOptions();
+        using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        TimeSpan slotTimeout = TimeSpan.FromSeconds(3);
+
+        bool acquired1 = await provider.TryAcquireAsync(semaphoreName, "holder-1", 1, metadata, slotTimeout);
+        bool acquiredBeforeExpiry = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
+        int countBeforeExpiry = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
+
+        // Act - wait until holder-1's heartbeat is older than the slot timeout
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        int countAfterExpiry = await provider.GetCurrentCountAsync(semaphoreName, slotTimeout);
+        bool acquiredAfterExpiry = await provider.TryAcquireAsync(semaphoreName, "holder-2", 1, metadata, slotTimeout);
+
+        // Assert
+        acquired1.ShouldBeTrue();
+        acquiredBeforeExpiry.ShouldBeFalse();
+        countBeforeExpiry.ShouldBe(1);
+        countAfterExpiry.ShouldBe(0);
+        acquiredAfterExpiry.ShouldBeTrue();
+        (await provider.IsHoldingAsync(semaphoreName, "holder-1")).ShouldBeFalse();
+        (await provider.IsHoldingAsync(semaphoreName, "holder-2")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ConcurrentInitialization_InNewSchema_ShouldNotFail()
+    {
+        // Several instances starting at once against an empty schema must not fail while
+        // creating the schema, table and index (CREATE ... IF NOT EXISTS is not safe under
+        // concurrency in PostgreSQL). Each instance is a separate provider, so the in-process
+        // initialization lock does not serialize them.
+        const int iterations = 5;
+        const int instanceCount = 8;
+        const int maxCount = 3;
+
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            string newSchemaName = $"test_schema_{Guid.NewGuid():N}";
+            var options = new PostgreSqlSemaphoreOptions
+            {
+                ConnectionString = connectionString,
+                TableName = "semaphore",
+                SchemaName = newSchemaName,
+                AutoCreateTable = true,
+                CommandTimeoutSeconds = 30
+            };
+
+            var providers = Enumerable.Range(0, instanceCount)
+                .Select(_ => new PostgreSqlSemaphoreProvider(Options.Create(options), logger))
+                .ToList();
+
+            try
+            {
+                // Act
+                bool[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
+                    provider.TryAcquireAsync(
+                        semaphoreName,
+                        $"holder-{i}",
+                        maxCount,
+                        new Dictionary<string, string>(),
+                        TimeSpan.FromMinutes(5)))));
+
+                // Assert
+                results.Count(r => r).ShouldBe(maxCount);
+            }
+            finally
+            {
+                foreach (PostgreSqlSemaphoreProvider provider in providers)
+                    provider.Dispose();
+
+                await DropSchemaAsync(newSchemaName);
+            }
+        }
+    }
+
+    private static async Task DropSchemaAsync(string schemaToDrop)
+    {
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"""DROP SCHEMA IF EXISTS "{schemaToDrop}" CASCADE""";
+            await command.ExecuteNonQueryAsync();
+        }
+        catch
+        {
+            // Best-effort cleanup — don't fail the test on teardown errors.
+        }
+    }
+
     private PostgreSqlSemaphoreOptions CreateOptions() => new()
     {
         ConnectionString = connectionString,

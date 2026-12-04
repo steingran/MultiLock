@@ -1,4 +1,4 @@
-﻿namespace MultiLock.Redis;
+namespace MultiLock.Redis;
 
 /// <summary>
 /// Configuration options for the Redis leader election provider.
@@ -23,6 +23,18 @@ public sealed class RedisLeaderElectionOptions
     public int Database { get; set; } = 0;
 
     /// <summary>
+    /// Gets or sets the TTL applied to the leader key in Redis on acquire
+    /// and on each heartbeat renewal.
+    /// The Redis provider uses this value instead of
+    /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored
+    /// by this provider.
+    /// Should be at least 2 times <see cref="LeaderElectionOptions.HeartbeatInterval"/>
+    /// (ideally 3 times or more) to tolerate missed renewals.
+    /// Default is 2 minutes.
+    /// </summary>
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>
     /// Validates the configuration options.
     /// </summary>
     /// <exception cref="ArgumentException">Thrown when configuration is invalid.</exception>
@@ -41,6 +53,11 @@ public sealed class RedisLeaderElectionOptions
         if (Database < 0)
         {
             throw new ArgumentException("Database number cannot be negative.", nameof(Database));
+        }
+
+        if (LeaseDuration < TimeSpan.FromMilliseconds(1))
+        {
+            throw new ArgumentException("Lease duration must be at least 1 millisecond.", nameof(LeaseDuration));
         }
     }
 }

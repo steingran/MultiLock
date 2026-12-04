@@ -26,15 +26,16 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 - **Consul: `SessionLockDelay` validation tightened.** The permitted maximum for `ConsulLeaderElectionOptions.SessionLockDelay` changed from **60 minutes** to **60 seconds**, matching Consul's own upper bound for session lock-delay. A value greater than 60 seconds now throws an `ArgumentException` at startup instead of being accepted.
 
   ```csharp
-  // ❌ Throws ArgumentException at startup (when the provider is constructed) —
-  //    the maximum is now 60 seconds, was previously 60 minutes:
-  var invalid = new ConsulLeaderElectionOptions { SessionLockDelay = TimeSpan.FromMinutes(5) };
+  builder.Services.AddConsulLeaderElection(options =>
+  {
+      // ❌ Throws ArgumentException at startup (when the provider is constructed) —
+      //    the maximum is now 60 seconds, was previously 60 minutes:
+      // options.SessionLockDelay = TimeSpan.FromMinutes(5);
 
-  // ✅ Valid — must be between 0 and 60 seconds (default is 15 seconds):
-  var valid = new ConsulLeaderElectionOptions { SessionLockDelay = TimeSpan.FromSeconds(15) };
+      // ✅ Valid — must be between 0 and 60 seconds (default is 15 seconds):
+      options.SessionLockDelay = TimeSpan.FromSeconds(15);
+  });
   ```
-
-  `SessionLockDelay` is an `init`-only property, so it is set through an object initializer (or configuration binding), not by reassignment.
 
   **Migration:** if you set `SessionLockDelay` above 60 seconds, lower it to 60 seconds or less. Configurations using the default (15 seconds) are unaffected.
 
@@ -147,8 +148,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddLeaderElection<InMemoryLeaderElectionProvider>(options =>
 {
     options.ElectionGroup = "my-service";
-    options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-    options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+    options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+    options.LockTimeout = TimeSpan.FromSeconds(30);
 });
 
 var app = builder.Build();
@@ -222,6 +223,44 @@ public class MyBackgroundService : BackgroundService
     }
 }
 ```
+
+## Multiple Elections
+
+An application can take part in more than one election, for example one for a scheduler and one for a cleanup job, each with its own leader. Register each election with a unique name by using the `AddKeyed...LeaderElection` methods, and inject it with `[FromKeyedServices(name)]`:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlLeaderElection("scheduler", connectionString);
+builder.Services.AddKeyedPostgreSqlLeaderElection("cleanup", connectionString, options =>
+{
+    options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+    options.LockTimeout = TimeSpan.FromSeconds(30);
+});
+
+public class CleanupJob : BackgroundService
+{
+    private readonly ILeaderElectionService _election;
+
+    public CleanupJob([FromKeyedServices("cleanup")] ILeaderElectionService election)
+    {
+        _election = election;
+    }
+
+    // ...
+}
+```
+
+Each named election:
+
+- has its own `ILeaderElectionService`, provider instance, provider options and `LeaderElectionOptions` (a named options instance, so `IOptionsMonitor<LeaderElectionOptions>.Get(name)` returns them),
+- runs as its own hosted service,
+- uses its name as the `ElectionGroup`, unless you set `ElectionGroup` in the options,
+- is controlled on its own: `AutoStart = false`, `StepDownAsync` and `TryAcquireLeadershipWithResultAsync` affect only that election.
+
+Every provider has `AddKeyed...LeaderElection` methods (`AddKeyedInMemoryLeaderElection`, `AddKeyedRedisLeaderElection`, `AddKeyedSqlServerLeaderElection` and so on). To use your own provider, call `AddKeyedLeaderElection<TProvider>(name)` or `AddKeyedLeaderElection(name, serviceProvider => ...)`.
+
+You can use one unkeyed election (`AddXxxLeaderElection`, injected as plain `ILeaderElectionService`) together with any number of named elections. Options for the unkeyed election do not apply to the named elections.
+
+> **Note:** Only one unkeyed election can be registered. A second `AddLeaderElection` or `AddXxxLeaderElection` call throws an `InvalidOperationException`. A second named election with the same name also throws.
 
 ## AsyncEnumerable API
 
@@ -444,7 +483,7 @@ await foreach (var change in service.GetLeadershipChangesAsync(cancellationToken
 
 #### Redis Provider
 
-- Uses atomic Redis commands (SET with NX and EX options)
+- Uses atomic Redis commands (`SET` with `NX` and an expiry)
 - Connection multiplexing is handled by StackExchange.Redis
 - No connection pool exhaustion under high concurrency
 
@@ -476,8 +515,8 @@ builder.Services.AddSqlServerLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+        options.LockTimeout = TimeSpan.FromSeconds(30);
     });
 ```
 
@@ -489,12 +528,14 @@ builder.Services.AddPostgreSQLLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+        options.LockTimeout = TimeSpan.FromSeconds(30);
     });
 ```
 
 ### Redis Provider
+
+Basic registration using the connection-string overload:
 
 ```csharp
 builder.Services.AddRedisLeaderElection(
@@ -502,10 +543,29 @@ builder.Services.AddRedisLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
+
+To set Redis-specific options such as `LeaseDuration`, use the `Action<RedisLeaderElectionOptions>` overload:
+
+```csharp
+builder.Services.AddRedisLeaderElection(
+    redisOptions =>
+    {
+        redisOptions.ConnectionString = "localhost:6379";
+        redisOptions.LeaseDuration = TimeSpan.FromMinutes(2);
+    },
+    options =>
+    {
+        options.ElectionGroup = "my-service";
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+    });
+```
+
+`LeaseDuration` is the TTL applied to the Redis leader key on both initial acquire and each heartbeat renewal. It should be at least 2× `HeartbeatInterval` (ideally 3× or more) to tolerate missed renewals. The default is 2 minutes.
+
+The Redis provider uses `LeaseDuration` in place of `LeaderElectionOptions.LockTimeout`; `LockTimeout` has no effect on this provider.
 
 ### Azure Blob Storage Provider
 
@@ -515,8 +575,7 @@ builder.Services.AddAzureBlobStorageLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -528,8 +587,7 @@ builder.Services.AddConsulLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -541,8 +599,7 @@ builder.Services.AddZooKeeperLeaderElection(
     options =>
     {
         options.ElectionGroup = "my-service";
-        options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-        options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+        options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
 
@@ -562,7 +619,7 @@ builder.Services.AddPostgreSQLLeaderElection(options =>
     leaderElectionOptions.ElectionGroup = "my-service";
     leaderElectionOptions.ParticipantId = Environment.MachineName;
     leaderElectionOptions.HeartbeatInterval = TimeSpan.FromSeconds(15);
-    leaderElectionOptions.HeartbeatTimeout = TimeSpan.FromSeconds(45);
+    leaderElectionOptions.LockTimeout = TimeSpan.FromSeconds(45);
     leaderElectionOptions.EnableDetailedLogging = true;
 });
 ```
@@ -583,7 +640,6 @@ builder.Services.AddZooKeeperLeaderElection(options =>
     leaderElectionOptions.ElectionGroup = "my-service";
     leaderElectionOptions.ParticipantId = $"{Environment.MachineName}-{Environment.ProcessId}";
     leaderElectionOptions.HeartbeatInterval = TimeSpan.FromSeconds(10);
-    leaderElectionOptions.HeartbeatTimeout = TimeSpan.FromSeconds(30);
 });
 ```
 
@@ -596,6 +652,27 @@ builder.Services.AddZooKeeperLeaderElection(options =>
 3. **Heartbeat**: The leader sends periodic heartbeats to maintain leadership
 4. **Failover**: If the leader fails, a new election occurs automatically
 
+### Releasing Leadership and Stepping Down
+
+- `ReleaseLeadershipAsync()` releases leadership, and the instance stays in the election. With `AutoStart = true` the instance can take leadership again on the next election attempt.
+- `StepDownAsync()` releases leadership and the instance leaves the election. It stays idle until you call `TryAcquireLeadershipAsync()` (one attempt) or `StartAsync()` with `AutoStart = true`.
+
+To run a job on exactly one instance ("take the lock, do the work, release"):
+
+```csharp
+if (await leaderElection.TryAcquireLeadershipAsync(cancellationToken))
+{
+    try
+    {
+        await DoWorkAsync(cancellationToken);
+    }
+    finally
+    {
+        await leaderElection.StepDownAsync(cancellationToken);
+    }
+}
+```
+
 ### Leadership Change Events
 
 The service provides an AsyncEnumerable API for observing leadership changes:
@@ -606,15 +683,51 @@ The service provides an AsyncEnumerable API for observing leadership changes:
 
 Use `GetLeadershipChangesAsync()` to subscribe to these events and optionally filter by event type using `LeadershipEventType` flags.
 
+### Acquiring Leadership on Demand
+
+`TryAcquireLeadershipAsync()` returns `false` both when another instance is the leader and when the provider fails (it logs the error). To tell these cases apart, use `TryAcquireLeadershipWithResultAsync()`. It returns a `LeadershipAcquisitionResult` whose `Status` is `Acquired`, `HeldByOther` or `Failed`. When the status is `Failed`, `Error` holds the provider exception. Cancellation still throws `OperationCanceledException`.
+
+```csharp
+LeadershipAcquisitionResult result = await _leaderElection.TryAcquireLeadershipWithResultAsync(cancellationToken);
+
+switch (result.Status)
+{
+    case LeadershipAcquisitionStatus.Acquired:
+        await DoLeaderWork(cancellationToken);
+        break;
+    case LeadershipAcquisitionStatus.HeldByOther:
+        _logger.LogInformation("Leader is {LeaderId}", result.CurrentLeader?.LeaderId);
+        break;
+    case LeadershipAcquisitionStatus.Failed:
+        // The lock backend is unavailable. Here we choose to fail open and run the work anyway.
+        _logger.LogWarning(result.Error, "Could not reach the lock backend; running the work anyway");
+        await DoLeaderWork(cancellationToken);
+        break;
+}
+```
+
 ### Configuration Options
 
-- **ElectionGroup**: Logical group name for the election (multiple services can have different groups)
-- **ParticipantId**: Unique identifier for this instance (auto-generated if not specified)
-- **HeartbeatInterval**: How often the leader sends heartbeats
-- **HeartbeatTimeout**: How long to wait before considering a leader dead
-- **ElectionInterval**: How often followers attempt to become leader
-- **LockTimeout**: Maximum time to hold a lock during election
-- **AutoStart**: Whether to automatically start the election process
+| Option | Description | Default |
+|--------|-------------|---------|
+| `ElectionGroup` | Logical group name for the election (multiple services can have different groups) | `"default"` |
+| `ParticipantId` | Unique identifier for this instance | Auto-generated |
+| `HeartbeatInterval` | How often the leader sends heartbeats | 10 seconds |
+| `LockTimeout` | Lease expiry: how long after the last heartbeat the leader is considered expired, so another participant can take over. It is not a time to wait for a lock. | 30 seconds |
+| `ElectionInterval` | How often followers attempt to become leader | 10 seconds |
+| `AutoStart` | Whether to automatically start the election process when the service starts. When `false`, the service does not try to acquire leadership by itself. Call `TryAcquireLeadershipAsync()` to take leadership; the service keeps it with heartbeats, but does not try again by itself after leadership is lost or released. | `true` |
+| `HeartbeatTimeout` | **Obsolete.** Has no effect. Use `LockTimeout`. | 90 seconds |
+
+**Rule: the expiry must be at least 2× the heartbeat interval.** The service throws an `ArgumentException` at startup when `LockTimeout` is less than or equal to `HeartbeatInterval`, because then another participant can take over from a healthy leader before its next heartbeat. It logs a warning when `LockTimeout` is less than 2× `HeartbeatInterval`. The defaults (10 seconds and 30 seconds) give 3 heartbeats before the leader expires.
+
+`LockTimeout` is used as the expiry by the In-Memory, File System, SQL Server and PostgreSQL providers. The other providers ignore it and use their own setting, which is renewed on each heartbeat and should also be at least 2× `HeartbeatInterval`:
+
+| Provider | Setting used instead of `LockTimeout` | Default |
+|----------|---------------------------------------|---------|
+| Redis | `RedisLeaderElectionOptions.LeaseDuration` | 2 minutes |
+| Azure Blob Storage | `AzureBlobStorageLeaderElectionOptions.LeaseDuration` | 60 seconds |
+| Consul | `ConsulLeaderElectionOptions.SessionTtl` | 60 seconds |
+| ZooKeeper | `ZooKeeperLeaderElectionOptions.SessionTimeout` (session liveness) | 30 seconds |
 
 ## Distributed Semaphores
 

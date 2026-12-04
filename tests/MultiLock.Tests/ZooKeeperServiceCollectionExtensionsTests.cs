@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using MultiLock.ZooKeeper;
 using Shouldly;
 using Xunit;
@@ -239,21 +240,34 @@ public class ZooKeeperServiceCollectionExtensionsTests
     }
 
     [Fact]
-    public void AddZooKeeperLeaderElection_ShouldAllowMultipleCalls()
+    public void AddZooKeeperLeaderElection_SecondCall_ShouldThrowInvalidOperationException()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddZooKeeperLeaderElection("localhost:2181");
+
+        // Act & Assert
+        Should.Throw<InvalidOperationException>(() => services.AddZooKeeperLeaderElection("localhost:2182", "/test"));
+    }
+
+    [Fact]
+    public void AddKeyedZooKeeperLeaderElection_ShouldAllowMultipleNames()
     {
         // Arrange
         var services = new ServiceCollection();
         services.AddLogging();
 
         // Act
-        services.AddZooKeeperLeaderElection("localhost:2181");
-        services.AddZooKeeperLeaderElection("localhost:2182", "/test");
+        services.AddKeyedZooKeeperLeaderElection("first", "localhost:2181");
+        services.AddKeyedZooKeeperLeaderElection("second", "localhost:2182", "/test");
 
         // Assert
         ServiceProvider provider = services.BuildServiceProvider();
-        ILeaderElectionProvider? leaderElectionProvider = provider.GetService<ILeaderElectionProvider>();
-        leaderElectionProvider.ShouldNotBeNull();
-        leaderElectionProvider.ShouldBeOfType<ZooKeeperLeaderElectionProvider>();
+        IOptionsMonitor<ZooKeeperLeaderElectionOptions> options = provider.GetRequiredService<IOptionsMonitor<ZooKeeperLeaderElectionOptions>>();
+        options.Get("first").ConnectionString.ShouldBe("localhost:2181");
+        options.Get("second").ConnectionString.ShouldBe("localhost:2182");
+        options.Get("second").RootPath.ShouldBe("/test");
     }
 }
 

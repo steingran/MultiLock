@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using MultiLock.FileSystem;
 using Shouldly;
 using Xunit;
@@ -138,21 +139,38 @@ public class FileSystemServiceCollectionExtensionsTests
     }
 
     [Fact]
-    public void AddFileSystemLeaderElection_ShouldAllowMultipleCalls()
+    public void AddFileSystemLeaderElection_SecondCall_ShouldThrowInvalidOperationException()
     {
         // Arrange
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddFileSystemLeaderElection(Path.Combine(Path.GetTempPath(), "test1"));
+
+        // Act & Assert
+        Should.Throw<InvalidOperationException>(() =>
+            services.AddFileSystemLeaderElection(Path.Combine(Path.GetTempPath(), "test2")));
+    }
+
+    [Fact]
+    public void AddKeyedFileSystemLeaderElection_ShouldAllowMultipleNames()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddLogging();
+        string directory1 = Path.Combine(Path.GetTempPath(), "test1");
+        string directory2 = Path.Combine(Path.GetTempPath(), "test2");
 
         // Act
-        services.AddFileSystemLeaderElection(Path.Combine(Path.GetTempPath(), "test1"));
-        services.AddFileSystemLeaderElection(Path.Combine(Path.GetTempPath(), "test2"));
+        services.AddKeyedFileSystemLeaderElection("first", directory1);
+        services.AddKeyedFileSystemLeaderElection("second", directory2);
 
         // Assert
         ServiceProvider provider = services.BuildServiceProvider();
-        ILeaderElectionProvider? leaderElectionProvider = provider.GetService<ILeaderElectionProvider>();
-        leaderElectionProvider.ShouldNotBeNull();
-        leaderElectionProvider.ShouldBeOfType<FileSystemLeaderElectionProvider>();
+        provider.GetRequiredKeyedService<ILeaderElectionProvider>("first").ShouldBeOfType<FileSystemLeaderElectionProvider>();
+        provider.GetRequiredKeyedService<ILeaderElectionProvider>("second").ShouldBeOfType<FileSystemLeaderElectionProvider>();
+        IOptionsMonitor<FileSystemLeaderElectionOptions> options = provider.GetRequiredService<IOptionsMonitor<FileSystemLeaderElectionOptions>>();
+        options.Get("first").DirectoryPath.ShouldBe(directory1);
+        options.Get("second").DirectoryPath.ShouldBe(directory2);
     }
 
     // AddFileSystemSemaphore tests

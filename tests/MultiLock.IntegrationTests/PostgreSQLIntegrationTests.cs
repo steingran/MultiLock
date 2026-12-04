@@ -3,6 +3,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.PostgreSQL;
+using Npgsql;
 using Shouldly;
 using Xunit;
 
@@ -11,7 +12,9 @@ namespace MultiLock.IntegrationTests;
 [Collection("PostgreSQL")]
 public class PostgreSqlIntegrationTests : IAsyncLifetime
 {
-    private const string connectionString = "Host=localhost;Database=leaderelection;Username=leaderelection;Password=leaderelection123";
+    private static readonly string connectionString =
+        Environment.GetEnvironmentVariable("MULTILOCK_POSTGRES_CONNECTION")
+        ?? "Host=localhost;Database=leaderelection;Username=leaderelection;Password=leaderelection123";
     private IHost? host1;
     private IHost? host2;
     private readonly ILogger<PostgreSqlLeaderElectionProvider> logger;
@@ -169,6 +172,88 @@ public class PostgreSqlIntegrationTests : IAsyncLifetime
 
         // Assert
         acquired2.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_AfterLockTimeoutExpires_ShouldAllowTakeover()
+    {
+        // Arrange
+        string tableName = $"test_leader_election_{Guid.NewGuid():N}";
+        var options = new PostgreSqlLeaderElectionOptions
+        {
+            ConnectionString = connectionString,
+            TableName = tableName,
+            SchemaName = "public",
+            AutoCreateTable = true,
+            CommandTimeoutSeconds = 30
+        };
+
+        using var provider1 = new PostgreSqlLeaderElectionProvider(Options.Create(options), logger);
+        using var provider2 = new PostgreSqlLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        TimeSpan lockTimeout = TimeSpan.FromSeconds(3);
+
+        bool acquired1 = await provider1.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, lockTimeout);
+        bool acquiredBeforeExpiry = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
+
+        // Act - wait until participant-1's heartbeat is older than the lock timeout
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        bool acquiredAfterExpiry = await provider2.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, lockTimeout);
+
+        // Assert
+        acquired1.ShouldBeTrue();
+        acquiredBeforeExpiry.ShouldBeFalse();
+        acquiredAfterExpiry.ShouldBeTrue();
+        (await provider2.IsLeaderAsync("test-group", "participant-2")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ConcurrentInitialization_InNewSchema_ShouldNotFail()
+    {
+        // Several instances starting at once against an empty schema must not fail while
+        // creating the schema, table and index (CREATE ... IF NOT EXISTS is not safe under
+        // concurrency in PostgreSQL). Each instance is a separate provider, so the in-process
+        // initialization lock does not serialize them.
+        const int iterations = 5;
+        const int instanceCount = 8;
+
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            string schemaName = $"test_schema_{Guid.NewGuid():N}";
+            var options = new PostgreSqlLeaderElectionOptions
+            {
+                ConnectionString = connectionString,
+                TableName = "leader_election",
+                SchemaName = schemaName,
+                AutoCreateTable = true,
+                CommandTimeoutSeconds = 30
+            };
+
+            var providers = Enumerable.Range(0, instanceCount)
+                .Select(_ => new PostgreSqlLeaderElectionProvider(Options.Create(options), logger))
+                .ToList();
+
+            try
+            {
+                // Act
+                bool[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
+                    provider.TryAcquireLeadershipAsync(
+                        "test-group",
+                        $"participant-{i}",
+                        new Dictionary<string, string>(),
+                        TimeSpan.FromMinutes(5)))));
+
+                // Assert
+                results.Count(r => r).ShouldBe(1);
+            }
+            finally
+            {
+                foreach (PostgreSqlLeaderElectionProvider provider in providers)
+                    provider.Dispose();
+
+                await DropSchemaAsync(schemaName);
+            }
+        }
     }
 
     [Fact]
@@ -357,10 +442,25 @@ public class PostgreSqlIntegrationTests : IAsyncLifetime
                     options.ElectionGroup = "integration-test";
                     options.ParticipantId = participantId;
                     options.HeartbeatInterval = TimeSpan.FromSeconds(5);
-                    options.HeartbeatTimeout = TimeSpan.FromSeconds(15);
                 });
             })
             .Build();
+    }
+
+    private static async Task DropSchemaAsync(string schemaName)
+    {
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"""DROP SCHEMA IF EXISTS "{schemaName}" CASCADE""";
+            await command.ExecuteNonQueryAsync();
+        }
+        catch
+        {
+            // Best-effort cleanup — don't fail the test on teardown errors.
+        }
     }
 
     private async Task<bool> IsPostgreSqlAvailableAsync()

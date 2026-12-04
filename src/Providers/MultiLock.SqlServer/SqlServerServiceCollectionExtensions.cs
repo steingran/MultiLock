@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace MultiLock.SqlServer;
 
@@ -45,6 +46,69 @@ public static class SqlServerServiceCollectionExtensions
         return services.AddSqlServerLeaderElection(
             options => options.ConnectionString = connectionString,
             configureLeaderElectionOptions);
+    }
+
+    // Keyed Leader Election Methods
+
+    /// <summary>
+    /// Adds a named (keyed) SQL Server leader election to the dependency injection container.
+    /// Use this to take part in more than one election from the same application.
+    /// Each named election gets its own provider, its own provider options and its own leader election options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the SQL Server options of this election.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedSqlServerLeaderElection(
+        this IServiceCollection services,
+        string name,
+        Action<SqlServerLeaderElectionOptions> configureOptions,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedLeaderElection(
+            name,
+            serviceProvider => CreateKeyedLeaderElectionProvider(serviceProvider, name),
+            configureLeaderElectionOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) SQL Server leader election to the dependency injection container with connection string.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="connectionString">The SQL Server connection string.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedSqlServerLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedSqlServerLeaderElection(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureLeaderElectionOptions);
+    }
+
+    private static SqlServerLeaderElectionProvider CreateKeyedLeaderElectionProvider(IServiceProvider serviceProvider, string name)
+    {
+        SqlServerLeaderElectionOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<SqlServerLeaderElectionOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<SqlServerLeaderElectionProvider>(serviceProvider, Options.Create(options));
     }
 
     // Semaphore Methods

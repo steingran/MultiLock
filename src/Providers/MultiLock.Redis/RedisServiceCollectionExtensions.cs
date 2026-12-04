@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace MultiLock.Redis;
 
@@ -68,6 +69,99 @@ public static class RedisServiceCollectionExtensions
                 options.Database = database;
             },
             configureLeaderElectionOptions);
+    }
+
+    // Keyed Leader Election Methods
+
+    /// <summary>
+    /// Adds a named (keyed) Redis leader election to the dependency injection container.
+    /// Use this to take part in more than one election from the same application.
+    /// Each named election gets its own provider, its own provider options and its own leader election options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the Redis options of this election.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedRedisLeaderElection(
+        this IServiceCollection services,
+        string name,
+        Action<RedisLeaderElectionOptions> configureOptions,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedLeaderElection(
+            name,
+            serviceProvider => CreateKeyedLeaderElectionProvider(serviceProvider, name),
+            configureLeaderElectionOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) Redis leader election to the dependency injection container with connection string.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="connectionString">The Redis connection string.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedRedisLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedRedisLeaderElection(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureLeaderElectionOptions);
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) Redis leader election to the dependency injection container with connection string and database.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the election. Resolve the election with <c>[FromKeyedServices(name)]</c> <see cref="ILeaderElectionService"/>.
+    /// The name is also the default <see cref="LeaderElectionOptions.ElectionGroup"/>.
+    /// </param>
+    /// <param name="connectionString">The Redis connection string.</param>
+    /// <param name="database">The Redis database number.</param>
+    /// <param name="configureLeaderElectionOptions">An action to configure the leader election options of this election.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when an election with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedRedisLeaderElection(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        int database,
+        Action<LeaderElectionOptions>? configureLeaderElectionOptions = null)
+    {
+        return services.AddKeyedRedisLeaderElection(
+            name,
+            options =>
+            {
+                options.ConnectionString = connectionString;
+                options.Database = database;
+            },
+            configureLeaderElectionOptions);
+    }
+
+    private static RedisLeaderElectionProvider CreateKeyedLeaderElectionProvider(IServiceProvider serviceProvider, string name)
+    {
+        RedisLeaderElectionOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<RedisLeaderElectionOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<RedisLeaderElectionProvider>(serviceProvider, Options.Create(options));
     }
 
     // Semaphore Methods

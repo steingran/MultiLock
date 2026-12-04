@@ -19,6 +19,8 @@ public sealed class ZooKeeperLeaderElectionOptions
 
     /// <summary>
     /// Gets or sets the session timeout for ZooKeeper connections.
+    /// The ZooKeeper provider uses this value instead of
+    /// <see cref="LeaderElectionOptions.LockTimeout"/>, which is ignored by this provider.
     /// Default is 30 seconds.
     /// </summary>
     public TimeSpan SessionTimeout { get; set; } = TimeSpan.FromSeconds(30);

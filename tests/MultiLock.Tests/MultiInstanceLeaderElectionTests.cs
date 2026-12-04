@@ -39,9 +39,8 @@ public class MultiInstanceLeaderElectionTests
                     options.ParticipantId = $"instance-{index}";
                     options.ElectionGroup = "test-group";
                     options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-                    options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
                     options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-                    options.AutoStart = false;
+                    options.AutoStart = true;
                 });
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 
@@ -175,9 +174,8 @@ public class MultiInstanceLeaderElectionTests
                     options.ParticipantId = $"instance-{index}";
                     options.ElectionGroup = "failover-test";
                     options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-                    options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
                     options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-                    options.AutoStart = false;
+                    options.AutoStart = true;
                 });
                 serviceCollection.AddSingleton<ILeaderElectionProvider, FileSystemLeaderElectionProvider>();
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
@@ -331,9 +329,8 @@ public class MultiInstanceLeaderElectionTests
                     options.ParticipantId = $"concurrent-instance-{index}";
                     options.ElectionGroup = "concurrent-test";
                     options.HeartbeatInterval = TimeSpan.FromMilliseconds(200);
-                    options.HeartbeatTimeout = TimeSpan.FromMilliseconds(600);
                     options.ElectionInterval = TimeSpan.FromMilliseconds(100);
-                    options.AutoStart = false;
+                    options.AutoStart = true;
                 });
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 
