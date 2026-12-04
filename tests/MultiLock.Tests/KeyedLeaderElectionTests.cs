@@ -378,6 +378,109 @@ public class KeyedLeaderElectionTests
     }
 
     [Fact]
+    public void KeyedElection_Options_ShouldHaveTheDefaults()
+    {
+        // Arrange
+        using IHost host = BuildHost(services => services.AddKeyedInMemoryLeaderElection("scheduler"));
+
+        // Act
+        LeaderElectionOptions options = host.Services.GetRequiredService<IOptionsMonitor<LeaderElectionOptions>>().Get("scheduler");
+
+        // Assert
+        var defaults = new LeaderElectionOptions();
+        options.HeartbeatInterval.ShouldBe(defaults.HeartbeatInterval);
+        options.LockTimeout.ShouldBe(defaults.LockTimeout);
+        options.ElectionInterval.ShouldBe(defaults.ElectionInterval);
+        options.AutoStart.ShouldBeTrue();
+    }
+
+    [Fact]
+    public void KeyedElection_WithInvalidOptions_ShouldThrowWhenResolved()
+    {
+        // Arrange
+        using IHost host = BuildHost(services => services.AddKeyedInMemoryLeaderElection("scheduler", options =>
+        {
+            options.HeartbeatInterval = TimeSpan.FromSeconds(10);
+            options.LockTimeout = TimeSpan.FromSeconds(5);
+        }));
+
+        // Act & Assert
+        Should.Throw<ArgumentException>(() => host.Services.GetRequiredKeyedService<ILeaderElectionService>("scheduler"))
+            .ParamName.ShouldBe(nameof(LeaderElectionOptions.LockTimeout));
+    }
+
+    [Fact]
+    public async Task KeyedElection_WithAutoStartFalse_ShouldNotParticipateUntilAcquired()
+    {
+        // Arrange: "manual" does not start on its own, "auto" does.
+        using IHost host = BuildHost(services =>
+        {
+            services.AddKeyedInMemoryLeaderElection("manual", options =>
+            {
+                FastTimings(options);
+                options.AutoStart = false;
+            });
+            services.AddKeyedInMemoryLeaderElection("auto", FastTimings);
+        });
+
+        ILeaderElectionService manual = host.Services.GetRequiredKeyedService<ILeaderElectionService>("manual");
+        ILeaderElectionService auto = host.Services.GetRequiredKeyedService<ILeaderElectionService>("auto");
+
+        // Act
+        await host.StartAsync();
+        await TestHelpers.WaitForConditionAsync(() => auto.IsLeader, WaitTimeout, CancellationToken.None);
+        await Task.Delay(TimeSpan.FromMilliseconds(500)); // Several election intervals.
+
+        // Assert
+        manual.IsLeader.ShouldBeFalse();
+        (await host.Services.GetRequiredKeyedService<ILeaderElectionProvider>("manual").GetCurrentLeaderAsync("manual")).ShouldBeNull();
+
+        LeadershipAcquisitionResult result = await manual.TryAcquireLeadershipWithResultAsync();
+        result.Status.ShouldBe(LeadershipAcquisitionStatus.Acquired);
+        manual.IsLeader.ShouldBeTrue();
+        auto.IsLeader.ShouldBeTrue();
+
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task KeyedElection_StepDown_ShouldOnlyAffectThatElection()
+    {
+        // Arrange: two application instances on the same backend. Instance A leads both elections.
+        using var backend = new InMemoryLeaderElectionProvider(NullLogger<InMemoryLeaderElectionProvider>.Instance);
+
+        using IHost hostA = BuildSharedBackendHost(backend);
+        using IHost hostB = BuildSharedBackendHost(backend);
+
+        ILeaderElectionService schedulerA = hostA.Services.GetRequiredKeyedService<ILeaderElectionService>("scheduler");
+        ILeaderElectionService cleanupA = hostA.Services.GetRequiredKeyedService<ILeaderElectionService>("cleanup");
+        ILeaderElectionService schedulerB = hostB.Services.GetRequiredKeyedService<ILeaderElectionService>("scheduler");
+        ILeaderElectionService cleanupB = hostB.Services.GetRequiredKeyedService<ILeaderElectionService>("cleanup");
+
+        await hostA.StartAsync();
+        await TestHelpers.WaitForConditionAsync(() => schedulerA.IsLeader && cleanupA.IsLeader, WaitTimeout, CancellationToken.None);
+        await hostB.StartAsync();
+
+        // Act: instance A steps down from "cleanup" only.
+        await cleanupA.StepDownAsync();
+
+        // Assert: instance B takes over "cleanup", A does not try again, and "scheduler" is not affected.
+        await TestHelpers.WaitForConditionAsync(() => cleanupB.IsLeader, WaitTimeout, CancellationToken.None);
+        await Task.Delay(TimeSpan.FromMilliseconds(500)); // Several election intervals.
+        cleanupA.IsLeader.ShouldBeFalse();
+        schedulerA.IsLeader.ShouldBeTrue();
+        schedulerB.IsLeader.ShouldBeFalse();
+
+        LeadershipAcquisitionResult result = await cleanupA.TryAcquireLeadershipWithResultAsync();
+        result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
+        result.CurrentLeader.ShouldNotBeNull();
+        result.CurrentLeader.LeaderId.ShouldBe(cleanupB.ParticipantId);
+
+        await hostB.StopAsync();
+        await hostA.StopAsync();
+    }
+
+    [Fact]
     public void UnkeyedRegistration_ShouldBeUnchanged()
     {
         // Arrange
@@ -401,7 +504,7 @@ public class KeyedLeaderElectionTests
     private static void FastTimings(LeaderElectionOptions options)
     {
         options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-        options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
+        options.LockTimeout = TimeSpan.FromMilliseconds(300);
         options.ElectionInterval = TimeSpan.FromMilliseconds(100);
     }
 

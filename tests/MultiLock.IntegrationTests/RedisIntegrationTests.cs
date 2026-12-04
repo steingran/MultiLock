@@ -548,7 +548,7 @@ public class RedisIntegrationTests : IAsyncLifetime
                         {
                             options.ParticipantId = $"{participantId}-{name}";
                             options.HeartbeatInterval = TimeSpan.FromMilliseconds(200);
-                            options.HeartbeatTimeout = TimeSpan.FromSeconds(1);
+                            options.LockTimeout = TimeSpan.FromSeconds(1);
                             options.ElectionInterval = TimeSpan.FromMilliseconds(200);
                         });
                 }

@@ -233,7 +233,7 @@ builder.Services.AddKeyedPostgreSqlLeaderElection("scheduler", connectionString)
 builder.Services.AddKeyedPostgreSqlLeaderElection("cleanup", connectionString, options =>
 {
     options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-    options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+    options.LockTimeout = TimeSpan.FromSeconds(30);
 });
 
 public class CleanupJob : BackgroundService
@@ -253,7 +253,8 @@ Each named election:
 
 - has its own `ILeaderElectionService`, provider instance, provider options and `LeaderElectionOptions` (a named options instance, so `IOptionsMonitor<LeaderElectionOptions>.Get(name)` returns them),
 - runs as its own hosted service,
-- uses its name as the `ElectionGroup`, unless you set `ElectionGroup` in the options.
+- uses its name as the `ElectionGroup`, unless you set `ElectionGroup` in the options,
+- is controlled on its own: `AutoStart = false`, `StepDownAsync` and `TryAcquireLeadershipWithResultAsync` affect only that election.
 
 Every provider has `AddKeyed...LeaderElection` methods (`AddKeyedInMemoryLeaderElection`, `AddKeyedRedisLeaderElection`, `AddKeyedSqlServerLeaderElection` and so on). To use your own provider, call `AddKeyedLeaderElection<TProvider>(name)` or `AddKeyedLeaderElection(name, serviceProvider => ...)`.
 
