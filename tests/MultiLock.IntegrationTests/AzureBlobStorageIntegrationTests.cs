@@ -391,7 +391,6 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
                     options.ElectionGroup = "integration-test";
                     options.ParticipantId = participantId;
                     options.HeartbeatInterval = TimeSpan.FromSeconds(5);
-                    options.HeartbeatTimeout = TimeSpan.FromSeconds(15);
                 });
             })
             .Build();

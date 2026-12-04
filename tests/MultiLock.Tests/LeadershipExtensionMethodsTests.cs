@@ -865,9 +865,8 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-            options.AutoStart = false;
+            options.AutoStart = true;
         });
         serviceCollection1.AddSingleton<ILeaderElectionService, LeaderElectionService>();
         ServiceProvider services1 = serviceCollection1.BuildServiceProvider();
@@ -880,9 +879,8 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-2";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-            options.AutoStart = false;
+            options.AutoStart = true;
         });
         serviceCollection2.AddSingleton<ILeaderElectionService, LeaderElectionService>();
         ServiceProvider services2 = serviceCollection2.BuildServiceProvider();
@@ -949,9 +947,8 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-            options.AutoStart = false;
+            options.AutoStart = true;
         });
         serviceCollection1.AddSingleton<ILeaderElectionService, LeaderElectionService>();
         ServiceProvider services1 = serviceCollection1.BuildServiceProvider();
@@ -964,9 +961,8 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-2";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-            options.AutoStart = false;
+            options.AutoStart = true;
         });
         serviceCollection2.AddSingleton<ILeaderElectionService, LeaderElectionService>();
         ServiceProvider services2 = serviceCollection2.BuildServiceProvider();
@@ -1045,9 +1041,8 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-            options.AutoStart = false;
+            options.AutoStart = true;
         });
         serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
         ServiceProvider services = serviceCollection.BuildServiceProvider();
@@ -1107,9 +1102,8 @@ public class LeadershipExtensionMethodsTests
             options.ParticipantId = "participant-1";
             options.ElectionGroup = "test-group";
             options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
-            options.HeartbeatTimeout = TimeSpan.FromMilliseconds(300);
             options.ElectionInterval = TimeSpan.FromMilliseconds(50);
-            options.AutoStart = false;
+            options.AutoStart = true;
         });
         serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
         ServiceProvider services = serviceCollection.BuildServiceProvider();

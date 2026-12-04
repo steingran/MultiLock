@@ -28,7 +28,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
@@ -40,7 +40,7 @@ switch (providerType)
             {
                 options.ElectionGroup = "sample-service";
                 options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-                options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+                options.LockTimeout = TimeSpan.FromSeconds(30);
                 options.EnableDetailedLogging = true;
             });
         break;
@@ -52,7 +52,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
@@ -63,7 +63,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
@@ -74,7 +74,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
@@ -85,7 +85,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
@@ -97,7 +97,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
@@ -108,7 +108,7 @@ switch (providerType)
         {
             options.ElectionGroup = "sample-service";
             options.HeartbeatInterval = TimeSpan.FromSeconds(10);
-            options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
+            options.LockTimeout = TimeSpan.FromSeconds(30);
             options.EnableDetailedLogging = true;
         });
         break;
