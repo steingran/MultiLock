@@ -18,7 +18,7 @@ This directory contains the CI/CD workflows for the MultiLock project.
 
 **Steps:**
 1. Checkout code
-2. Setup .NET 8.0 SDK
+2. Setup .NET 10.0 and 11.0 SDKs
 3. Restore dependencies
 4. Build solution in Release mode
 5. Start Docker Compose services (PostgreSQL, Redis, SQL Server, Consul, ZooKeeper, Azurite)
@@ -56,7 +56,7 @@ The MultiLock project publishes **8 provider packages**, each containing the cor
 
 **Steps:**
 1. Checkout code with full git history (required for MinVer)
-2. Setup .NET 8.0 SDK
+2. Setup .NET 10.0 and 11.0 SDKs
 3. Install dotnet-validate tool
 4. Restore dependencies
 5. Build solution in Release mode
