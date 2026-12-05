@@ -20,6 +20,7 @@ public class MultiInstanceLeaderElectionTests
         var services = new List<ILeaderElectionService>();
         var leadershipEvents = new List<(int InstanceId, bool IsLeader, DateTime Timestamp)>();
         var eventTasks = new List<Task>();
+        var subscribersRegistered = new List<Task>();
         var cts = new CancellationTokenSource();
 
         try
@@ -45,14 +46,16 @@ public class MultiInstanceLeaderElectionTests
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 
                 ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
-                ILeaderElectionService service = serviceProvider.GetRequiredService<ILeaderElectionService>();
+                var service = (LeaderElectionService)serviceProvider.GetRequiredService<ILeaderElectionService>();
+                var subscriberRegistered = new TaskCompletionSource();
+                subscribersRegistered.Add(subscriberRegistered.Task);
 
                 int instanceId = i;
                 // Subscribe to leadership changes using AsyncEnumerable
                 CancellationToken cancellationToken = cts.Token;
                 var eventTask = Task.Run(async () =>
                 {
-                    await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsync(cancellationToken))
+                    await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered))
                     {
                         lock (leadershipEvents)
                         {
@@ -65,8 +68,11 @@ public class MultiInstanceLeaderElectionTests
                 services.Add(service);
             }
 
-            // Give event subscriptions time to start
-            await Task.Delay(TimeSpan.FromMilliseconds(100), cts.Token);
+            // Wait for every subscriber to be registered. The subscription is only registered when the
+            // consumer first calls MoveNextAsync, and events broadcast before that are not delivered to it.
+            // A fixed delay is not enough: on a busy machine a consumer task can start after StartAsync
+            // has already broadcast the "became leader" event, and the test then misses that event.
+            await Task.WhenAll(subscribersRegistered).WaitAsync(cts.Token);
 
             // Act - Start all instances
             Task[] startTasks = services.Select(s => s.StartAsync(cts.Token)).ToArray();
@@ -152,6 +158,7 @@ public class MultiInstanceLeaderElectionTests
         var services = new List<ILeaderElectionService>();
         var leadershipChanges = new List<string>();
         var eventTasks = new List<Task>();
+        var subscribersRegistered = new List<Task>();
         var cts = new CancellationTokenSource();
         string tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
 
@@ -181,13 +188,15 @@ public class MultiInstanceLeaderElectionTests
                 serviceCollection.AddSingleton<ILeaderElectionService, LeaderElectionService>();
 
                 ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
-                ILeaderElectionService service = serviceProvider.GetRequiredService<ILeaderElectionService>();
+                var service = (LeaderElectionService)serviceProvider.GetRequiredService<ILeaderElectionService>();
+                var subscriberRegistered = new TaskCompletionSource();
+                subscribersRegistered.Add(subscriberRegistered.Task);
 
                 // Subscribe to leadership changes using AsyncEnumerable
                 CancellationToken cancellationToken = cts.Token;
                 var eventTask = Task.Run(async () =>
                 {
-                    await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsync(cancellationToken))
+                    await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered))
                     {
                         if (e.BecameLeader)
                         {
@@ -209,6 +218,12 @@ public class MultiInstanceLeaderElectionTests
 
                 services.Add(service);
             }
+
+            // Wait for every subscriber to be registered. The subscription is only registered when the
+            // consumer first calls MoveNextAsync, and events broadcast before that are not delivered to it.
+            // A fixed delay is not enough: on a busy machine a consumer task can start after StartAsync
+            // has already broadcast the "became leader" event, and the test then misses that event.
+            await Task.WhenAll(subscribersRegistered).WaitAsync(cts.Token);
 
             // Act - Start all instances
             Task[] startTasks = services.Select(s => s.StartAsync(cts.Token)).ToArray();
