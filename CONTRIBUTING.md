@@ -41,7 +41,7 @@ This project adheres to the Contributor Covenant Code of Conduct. By participati
 
 ### Prerequisites
 
-- **.NET 8.0 SDK** or later
+- **.NET 10.0 and .NET 11.0 SDKs** (the tests run on both)
 - **Docker Desktop** (for integration tests)
 - **Git**
 - **Visual Studio 2022**, **JetBrains Rider**, or **VS Code** (recommended)
@@ -140,7 +140,7 @@ MultiLock/
 
 This project follows modern C# best practices and conventions:
 
-- **Use the latest C# syntax** available in .NET 8.0
+- **Use the latest C# syntax** available in the installed .NET SDK
 - **Enable nullable reference types** (`<Nullable>enable</Nullable>`)
 - **One class/interface/record per file**
 - **No `#region` directives** - use comments instead
