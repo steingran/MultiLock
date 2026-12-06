@@ -15,10 +15,16 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 
 ## Requirements
 
-- **.NET 8.0** or **.NET 10.0**
+- **.NET 10.0** or later (tested on .NET 10 and .NET 11)
 - Supported platforms: Windows, Linux, macOS
 
 ## Breaking Changes
+
+### v3.0.0
+
+- **.NET 8 is no longer supported.** The packages now target `net10.0` only. .NET 8 reached end of support on November 10, 2026. Applications on .NET 10 or .NET 11 use the `net10.0` build.
+
+  **Migration:** upgrade your application to .NET 10 or later. If you must stay on .NET 8, stay on MultiLock 2.x.
 
 ### v2.0.0
 

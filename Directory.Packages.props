@@ -4,7 +4,7 @@
     <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
-  <!-- Packages that support both .NET 8 and .NET 10 -->
+  <!-- Packages must support .NET 10 (library) and .NET 11 (tests) -->
   <ItemGroup>
     <PackageVersion Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageVersion Include="Consul" Version="1.8.0" />
