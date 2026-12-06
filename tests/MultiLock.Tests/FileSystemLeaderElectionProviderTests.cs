@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -11,6 +12,10 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
 {
     private const string ElectionGroup = "release-test";
     private static readonly Dictionary<string, string> NoMeta = [];
+
+    // Before the group lock, more than one participant won 10-45% of these races, so 100 rounds
+    // fail reliably without the lock.
+    private const int Rounds = 100;
 
     private readonly ILoggerFactory loggerFactory;
     private readonly string directoryPath;
@@ -151,6 +156,185 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
         // Assert - the follower does not have to wait for the lock timeout
         (await follower.TryAcquireLeadershipAsync(ElectionGroup, "follower", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
         (await follower.IsLeaderAsync(ElectionGroup, "follower")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadershipAsync_WhenParticipantsRaceForAFreeGroup_ShouldLetOnlyOneWin()
+    {
+        // Without a lock around the read-check-write, two participants can both find no leader file,
+        // both write it, and both think they are the leader.
+        using FileSystemLeaderElectionProvider p0 = CreateProvider();
+        using FileSystemLeaderElectionProvider p1 = CreateProvider();
+        using FileSystemLeaderElectionProvider p2 = CreateProvider();
+        FileSystemLeaderElectionProvider[] participants = [p0, p1, p2];
+
+        for (int round = 0; round < Rounds; round++)
+        {
+            if (File.Exists(leaderFilePath))
+                File.Delete(leaderFilePath);
+
+            bool[] acquired = await RaceAsync(participants.Length, i =>
+                participants[i].TryAcquireLeadershipAsync(ElectionGroup, $"participant-{i}", NoMeta, TimeSpan.FromMinutes(5)));
+
+            acquired.Count(a => a).ShouldBe(1, $"exactly one participant should win round {round}");
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadershipAsync_WhenParticipantsRaceToReplaceAnExpiredLeader_ShouldLetOnlyOneWin()
+    {
+        using FileSystemLeaderElectionProvider p0 = CreateProvider();
+        using FileSystemLeaderElectionProvider p1 = CreateProvider();
+        using FileSystemLeaderElectionProvider p2 = CreateProvider();
+        FileSystemLeaderElectionProvider[] participants = [p0, p1, p2];
+
+        for (int round = 0; round < Rounds; round++)
+        {
+            WriteExpiredLeaderFile("old-leader");
+
+            bool[] acquired = await RaceAsync(participants.Length, i =>
+                participants[i].TryAcquireLeadershipAsync(ElectionGroup, $"participant-{i}", NoMeta, TimeSpan.FromMinutes(5)));
+
+            acquired.Count(a => a).ShouldBe(1, $"exactly one participant should take over in round {round}");
+        }
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeatAsync_WhileAnotherParticipantTakesOver_ShouldNotLetBothLead()
+    {
+        // The leader's heartbeat is late, so another participant takes over at the same time as the
+        // heartbeat. Either may win, but not both: the heartbeat must not write the old leader's ID
+        // back over the new leader's.
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        using FileSystemLeaderElectionProvider challenger = CreateProvider();
+
+        for (int round = 0; round < Rounds; round++)
+        {
+            WriteExpiredLeaderFile("leader");
+
+            bool[] succeeded = await RaceAsync(2, i => i == 0
+                ? leader.UpdateHeartbeatAsync(ElectionGroup, "leader", NoMeta)
+                : challenger.TryAcquireLeadershipAsync(ElectionGroup, "challenger", NoMeta, TimeSpan.FromMinutes(5)));
+
+            succeeded.Count(s => s).ShouldBe(1, $"exactly one of the two should lead after round {round}");
+        }
+    }
+
+    [Fact]
+    public async Task ReleaseLeadershipAsync_WhileAnotherParticipantTakesOver_ShouldNotDeleteTheNewLeadersFile()
+    {
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        using FileSystemLeaderElectionProvider challenger = CreateProvider();
+
+        for (int round = 0; round < Rounds; round++)
+        {
+            WriteExpiredLeaderFile("leader");
+
+            bool[] results = await RaceAsync(2, async i =>
+            {
+                if (i == 1)
+                    return await challenger.TryAcquireLeadershipAsync(ElectionGroup, "challenger", NoMeta, TimeSpan.FromMinutes(5));
+
+                await leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
+                return false;
+            });
+
+            if (results[1])
+            {
+                (await challenger.IsLeaderAsync(ElectionGroup, "challenger"))
+                    .ShouldBeTrue($"the new leader's file should still be there after round {round}");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadershipAsync_WhileTheGroupLockIsHeld_ShouldWaitForIt()
+    {
+        // Arrange - another participant (or process) is in the middle of reading and writing the leader file
+        using FileSystemLeaderElectionProvider participant = CreateProvider();
+        Directory.CreateDirectory(directoryPath);
+        var groupLock = new FileStream(leaderFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        // Act
+        Task<bool> acquire = participant.TryAcquireLeadershipAsync(ElectionGroup, "participant", NoMeta, TimeSpan.FromMinutes(5));
+        await Task.Delay(100);
+        bool completedWhileLocked = acquire.IsCompleted;
+        await groupLock.DisposeAsync();
+
+        // Assert
+        completedWhileLocked.ShouldBeFalse("the participant should wait for the group lock");
+        (await acquire.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadershipAsync_WhenCancelledWhileWaitingForTheGroupLock_ShouldThrow()
+    {
+        using FileSystemLeaderElectionProvider participant = CreateProvider();
+        Directory.CreateDirectory(directoryPath);
+        await using var groupLock = new FileStream(leaderFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        using var cts = new CancellationTokenSource();
+
+        // The call returns once it is waiting for the group lock, so the cancellation reaches that wait.
+        Task<bool> acquire = participant.TryAcquireLeadershipAsync(ElectionGroup, "participant", NoMeta, TimeSpan.FromMinutes(5), cts.Token);
+        await cts.CancelAsync();
+
+        LeaderElectionProviderException exception = await Should.ThrowAsync<LeaderElectionProviderException>(acquire);
+
+        exception.InnerException.ShouldBeAssignableTo<OperationCanceledException>();
+        File.Exists(leaderFilePath).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ReleaseLeadershipAsync_WhenTheFileIsGoneOnceTheGroupLockIsFree_ShouldDoNothing()
+    {
+        // Arrange - the release finds the file, then waits for the group lock while the file is removed
+        var logger = new CapturingLogger();
+        using FileSystemLeaderElectionProvider leader = CreateProvider(logger);
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        var groupLock = new FileStream(leaderFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        // Act - the call returns once the release is waiting for the group lock
+        Task release = leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
+        File.Delete(leaderFilePath);
+        await groupLock.DisposeAsync();
+        await release.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        File.Exists(leaderFilePath).ShouldBeFalse();
+        logger.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning);
+    }
+
+    private void WriteExpiredLeaderFile(string leaderId)
+    {
+        Directory.CreateDirectory(directoryPath);
+        DateTimeOffset longAgo = DateTimeOffset.UtcNow.AddHours(-1);
+        File.WriteAllText(leaderFilePath, JsonSerializer.Serialize(new LeaderFileContent
+        {
+            LeaderId = leaderId,
+            LeadershipAcquiredAt = longAgo,
+            LastHeartbeat = longAgo
+        }));
+    }
+
+    /// <summary>
+    /// Starts <paramref name="count"/> attempts on dedicated threads and releases them at the same time,
+    /// so that they reach the leader file together.
+    /// </summary>
+    private static async Task<bool[]> RaceAsync(int count, Func<int, Task<bool>> attempt)
+    {
+        using var barrier = new Barrier(count);
+        Task<bool>[] attempts = Enumerable.Range(0, count)
+            .Select(i => Task.Factory.StartNew(
+                () =>
+                {
+                    barrier.SignalAndWait();
+                    return attempt(i);
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap())
+            .ToArray();
+        return await Task.WhenAll(attempts);
     }
 
     private static Task ReadContinuouslyAsync(FileSystemLeaderElectionProvider provider, string participantId, CancellationToken cancellationToken) =>

@@ -490,6 +490,7 @@ await foreach (var change in service.GetLeadershipChangesAsync(cancellationToken
 #### File System Provider
 
 - Uses file locking for mutual exclusion
+- Each election group has a lock file next to its leader file (`<group>.leader.lock` with the default extension). A participant holds it open exclusively while it reads, checks and writes the leader file, so only one participant can win
 - **Note**: Only suitable for single-machine scenarios
 - File locks are automatically released on process termination
 
