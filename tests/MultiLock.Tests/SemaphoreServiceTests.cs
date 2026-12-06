@@ -726,6 +726,36 @@ public class SemaphoreServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task HeartbeatLost_WithAutoStartTrue_AcquiresSlotAgainWhenItBecomesFree()
+    {
+        // Arrange: short heartbeat interval so the loss is detected quickly.
+        const string semaphore = "auto-heartbeat-lost-semaphore";
+        var emptyMetadata = new Dictionary<string, string>();
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = semaphore,
+            MaxCount = 1,
+            AutoStart = true,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(50),
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
+            AcquisitionInterval = TimeSpan.FromMilliseconds(50)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        await WaitUntilAsync(() => service.IsHolding, TimeSpan.FromSeconds(5));
+
+        // Act: another holder takes the slot in the store, so the next heartbeat fails.
+        await provider.ReleaseAsync(semaphore, service.HolderId);
+        (await provider.TryAcquireAsync(semaphore, "other", 1, emptyMetadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        await WaitUntilAsync(() => !service.IsHolding, TimeSpan.FromSeconds(5));
+
+        // Assert: the service schedules a new attempt, and takes the slot when it is free again.
+        service.CurrentStatus.NextAcquisitionAttempt.ShouldNotBeNull();
+        await provider.ReleaseAsync(semaphore, "other");
+        await WaitUntilAsync(() => service.IsHolding, TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
     public async Task WaitForSlotAsync_WhileProviderCallIsInProgress_ReturnsOnTimeoutAndOnCancellation()
     {
         // Arrange: the provider never answers, so an acquire call holds the state lock of the service.
