@@ -753,12 +753,22 @@ builder.Services.AddSemaphore<InMemorySemaphoreProvider>(options =>
 {
     options.SemaphoreName = "api-rate-limiter";
     options.MaxCount = 5;
-    options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-    options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+
+    // The code below takes a slot for each call and releases it afterwards.
+    options.AutoStart = false;
 });
 
 var app = builder.Build();
 ```
+
+### AutoStart: Hold a Slot or Acquire on Demand
+
+`AutoStart` selects one of two patterns:
+
+- `AutoStart = true` (default): the service acquires a slot when it starts and holds it while it runs. It acquires a slot again after the slot is released or lost. Use this when a limited number of instances may do a type of work.
+- `AutoStart = false`: the service acquires a slot only when you call `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. It keeps the slot with heartbeats until you release it. After the slot is released or lost, the service does not acquire it again by itself. Use this for "acquire, do the work, release".
+
+The examples below use `AutoStart = false`.
 
 ### Using the Semaphore Service
 
@@ -904,7 +914,7 @@ builder.Services.AddFileSystemSemaphore(
 | `MaxRetryAttempts` | Retry attempts for transient failures | 3 |
 | `RetryBaseDelay` | Base delay between retries | 100ms |
 | `RetryMaxDelay` | Maximum delay between retries | 5 seconds |
-| `AutoStart` | Start acquiring on service start | true |
+| `AutoStart` | When `true`, the service acquires a slot when it starts, holds it, and acquires it again after a release or loss. When `false`, the service acquires a slot only on `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. See [AutoStart](#autostart-hold-a-slot-or-acquire-on-demand). | true |
 | `EnableDetailedLogging` | Enable verbose logging | false |
 
 ### Semaphore vs Leader Election

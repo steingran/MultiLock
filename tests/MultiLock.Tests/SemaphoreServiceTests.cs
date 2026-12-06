@@ -567,6 +567,212 @@ public class SemaphoreServiceTests : IAsyncLifetime
         service.IsHolding.ShouldBeTrue();
     }
 
+    [Fact]
+    public async Task ReleaseAsync_WithAutoStartFalse_DoesNotAcquireSlotAgain()
+    {
+        // Arrange
+        const string semaphore = "manual-release-semaphore";
+        service = CreateManualService(semaphore);
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+
+        // Act: release, then wait for several acquisition intervals.
+        await service.ReleaseAsync();
+        await Task.Delay(300);
+
+        // Assert: the service did not take the slot back, so another holder can acquire it.
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(0);
+        (await provider.TryAcquireAsync(semaphore, "other-holder", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5)))
+            .ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task AcquireScopeAsync_WithAutoStartFalse_DoesNotAcquireSlotAgainAfterDispose()
+    {
+        // Arrange
+        const string semaphore = "manual-scope-semaphore";
+        service = CreateManualService(semaphore);
+
+        // Act
+        await using (SemaphoreAcquisition? scope = await service.AcquireScopeAsync())
+        {
+            scope.ShouldNotBeNull();
+        }
+
+        await Task.Delay(300);
+
+        // Assert
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_WithAutoStartTrue_AcquiresSlotAgain()
+    {
+        // Arrange: AutoStart = true means "hold a slot while the service runs".
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = "auto-release-semaphore",
+            MaxCount = 1,
+            AutoStart = true,
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
+            AcquisitionInterval = TimeSpan.FromMilliseconds(50)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        await WaitUntilAsync(() => service.IsHolding, TimeSpan.FromSeconds(5));
+
+        // Act
+        await service.ReleaseAsync();
+
+        // Assert: the acquisition timer takes the slot again.
+        await WaitUntilAsync(() => service.IsHolding, TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_AcquiresFreeSlotWithoutOtherCalls()
+    {
+        // Arrange
+        service = CreateManualService("manual-wait-free-semaphore");
+
+        // Act: no TryAcquireAsync call. The wait itself must acquire the slot.
+        await service.WaitForSlotAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        service.IsHolding.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_AcquiresSlotWhenItBecomesFree()
+    {
+        // Arrange: another holder has the only slot.
+        const string semaphore = "manual-wait-full-semaphore";
+        await provider.TryAcquireAsync(semaphore, "other-holder", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+        service = CreateManualService(semaphore);
+
+        Task<bool> waitTask = service.WaitForSlotAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(150);
+        waitTask.IsCompleted.ShouldBeFalse();
+
+        // Act
+        await provider.ReleaseAsync(semaphore, "other-holder");
+
+        // Assert
+        (await waitTask.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+        service.IsHolding.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_AfterReleaseOfOwnSlot_AcquiresAgain()
+    {
+        // Arrange: a waiter is active while the service releases its own slot.
+        service = CreateManualService("manual-wait-release-semaphore");
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+        await service.ReleaseAsync();
+
+        // Act
+        bool acquired = await service.WaitForSlotAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        acquired.ShouldBeTrue();
+        service.IsHolding.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_AfterTimeout_StopsAcquiring()
+    {
+        // Arrange: another holder has the only slot, so the wait times out.
+        const string semaphore = "manual-wait-timeout-semaphore";
+        await provider.TryAcquireAsync(semaphore, "other-holder", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+        service = CreateManualService(semaphore);
+
+        (await service.WaitForSlotAsync(TimeSpan.FromMilliseconds(200))).ShouldBeFalse();
+
+        // Act: the slot becomes free after the waiter has left.
+        await provider.ReleaseAsync(semaphore, "other-holder");
+        await Task.Delay(300);
+
+        // Assert: no caller waits for the slot, so the service must not acquire it.
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task HeartbeatLost_WithAutoStartFalse_DoesNotAcquireSlotAgain()
+    {
+        // Arrange: short heartbeat interval so the loss is detected quickly.
+        const string semaphore = "manual-heartbeat-lost-semaphore";
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = semaphore,
+            MaxCount = 1,
+            AutoStart = false,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(50),
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
+            AcquisitionInterval = TimeSpan.FromMilliseconds(50)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+
+        // Act: the slot is removed in the store, so the next heartbeat fails.
+        await provider.ReleaseAsync(semaphore, service.HolderId);
+        await WaitUntilAsync(() => !service.IsHolding, TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+
+        // Assert
+        service.IsHolding.ShouldBeFalse();
+        service.CurrentStatus.NextAcquisitionAttempt.ShouldBeNull();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WhileProviderCallIsInProgress_ReturnsOnTimeoutAndOnCancellation()
+    {
+        // Arrange: the provider never answers, so an acquire call holds the state lock of the service.
+        var mockProvider = new Mock<ISemaphoreProvider>();
+        mockProvider.Setup(p => p.TryAcquireAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(),
+                It.IsAny<IReadOnlyDictionary<string, string>>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string _, string _, int _, IReadOnlyDictionary<string, string> _, TimeSpan _, CancellationToken ct) =>
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return false;
+            });
+
+        var options = new SemaphoreOptions { SemaphoreName = "blocked-provider-semaphore", MaxCount = 1, AutoStart = false };
+        await using var blockedService = new SemaphoreService(
+            mockProvider.Object, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+
+        using var acquireCts = new CancellationTokenSource();
+        Task<bool> blockedAcquire = blockedService.TryAcquireAsync(acquireCts.Token);
+
+        for (int i = 0; i < 20; i++)
+        {
+            // Act and assert: the timeout gives false, in a time close to the timeout.
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            (await blockedService.WaitForSlotAsync(TimeSpan.FromMilliseconds(50))).ShouldBeFalse();
+            stopwatch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(2));
+
+            // Act and assert: cancellation gives OperationCanceledException.
+            using var waitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            await Should.ThrowAsync<OperationCanceledException>(() => blockedService.WaitForSlotAsync(waitCts.Token));
+        }
+
+        await acquireCts.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => blockedAcquire);
+    }
+
+    private SemaphoreService CreateManualService(string semaphoreName) =>
+        new(provider, Options.Create(new SemaphoreOptions
+        {
+            SemaphoreName = semaphoreName,
+            MaxCount = 1,
+            AutoStart = false,
+            // Far longer than the test runs, so that a holder that never heartbeats does not expire.
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
+            AcquisitionInterval = TimeSpan.FromMilliseconds(50)
+        }), loggerFactory.CreateLogger<SemaphoreService>());
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         using var cts = new CancellationTokenSource(timeout);
