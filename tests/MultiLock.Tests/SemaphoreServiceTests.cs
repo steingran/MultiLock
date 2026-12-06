@@ -1066,6 +1066,87 @@ public class SemaphoreServiceTests : IAsyncLifetime
         service.IsHolding.ShouldBeTrue();
     }
 
+    [Fact]
+    public async Task TryAcquireAsync_WithAutoStartFalse_WhenSlotIsHeldWithoutOwner_TakesItWithoutProviderCall()
+    {
+        // Arrange: the provider blocks in the acquire call until the test lets it continue.
+        var acquireStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acquireResult = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int acquireCalls = 0;
+
+        var mockProvider = new Mock<ISemaphoreProvider>();
+        mockProvider.Setup(p => p.TryAcquireAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(),
+                It.IsAny<IReadOnlyDictionary<string, string>>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                Interlocked.Increment(ref acquireCalls);
+                acquireStarted.TrySetResult();
+                return acquireResult.Task;
+            });
+        mockProvider.Setup(p => p.GetCurrentCountAsync(It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(1);
+        mockProvider.Setup(p => p.UpdateHeartbeatAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyDictionary<string, string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var options = new SemaphoreOptions { SemaphoreName = "caller-no-owner-semaphore", MaxCount = 1, AutoStart = false };
+        await using var manualService = new SemaphoreService(
+            mockProvider.Object, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+
+        // A waiter starts a background acquisition and leaves while the provider call is in progress.
+        using var waitCts = new CancellationTokenSource();
+        Task wait = manualService.WaitForSlotAsync(waitCts.Token);
+        await acquireStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await waitCts.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => wait.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        // The background acquisition succeeds after the waiter has left: the slot has no owner.
+        acquireResult.SetResult(true);
+        await WaitUntilAsync(() => manualService.IsHolding, TimeSpan.FromSeconds(10));
+
+        // Act and assert: the next caller becomes the owner, and a second caller does not get the slot.
+        (await manualService.TryAcquireAsync()).ShouldBeTrue();
+        (await manualService.TryAcquireAsync()).ShouldBeFalse();
+        manualService.IsHolding.ShouldBeTrue();
+        acquireCalls.ShouldBe(1);
+
+        // The owner can release the slot.
+        await manualService.ReleaseAsync();
+        manualService.IsHolding.ShouldBeFalse();
+        mockProvider.Verify(p => p.ReleaseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartTrue_WhenServiceAcquiresLater_CompletesForEachWaiter()
+    {
+        // Arrange: another holder has the only slot, so the service cannot acquire at the start.
+        const string semaphore = "caller-autostart-wait-semaphore";
+        await provider.TryAcquireAsync(semaphore, "other-holder", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = semaphore,
+            MaxCount = 1,
+            AutoStart = true,
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
+            AcquisitionInterval = TimeSpan.FromMilliseconds(50)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        service.IsHolding.ShouldBeFalse();
+
+        Task firstWait = service.WaitForSlotAsync();
+        Task<bool> secondWait = service.WaitForSlotAsync(TimeSpan.FromSeconds(30));
+
+        // Act: the slot becomes free and the service acquires it in the background.
+        await provider.ReleaseAsync(semaphore, "other-holder");
+
+        // Assert: the slot belongs to the service, so both waits complete.
+        await firstWait.WaitAsync(TimeSpan.FromSeconds(10));
+        (await secondWait.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue();
+        service.IsHolding.ShouldBeTrue();
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         int current;
