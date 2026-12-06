@@ -149,4 +149,67 @@ public static class SqlServerServiceCollectionExtensions
             options => options.ConnectionString = connectionString,
             configureSemaphoreOptions);
     }
+
+    // Keyed Semaphore Methods
+
+    /// <summary>
+    /// Adds a named (keyed) SQL Server semaphore to the dependency injection container.
+    /// Use this to have more than one semaphore in the same application.
+    /// Each named semaphore gets its own provider, its own provider options and its own semaphore options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the SQL Server options of this semaphore.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedSqlServerSemaphore(
+        this IServiceCollection services,
+        string name,
+        Action<SqlServerSemaphoreOptions> configureOptions,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedSemaphore(
+            name,
+            serviceProvider => CreateKeyedSemaphoreProvider(serviceProvider, name),
+            configureSemaphoreOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) SQL Server semaphore to the dependency injection container with connection string.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="connectionString">The SQL Server connection string.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedSqlServerSemaphore(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        return services.AddKeyedSqlServerSemaphore(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureSemaphoreOptions);
+    }
+
+    private static SqlServerSemaphoreProvider CreateKeyedSemaphoreProvider(IServiceProvider serviceProvider, string name)
+    {
+        SqlServerSemaphoreOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<SqlServerSemaphoreOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<SqlServerSemaphoreProvider>(serviceProvider, Options.Create(options));
+    }
 }

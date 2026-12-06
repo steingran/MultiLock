@@ -919,6 +919,53 @@ builder.Services.AddFileSystemSemaphore(
 | `AutoStart` | When `true`, the service acquires a slot when it starts, holds it, and acquires it again after a release or loss. When `false`, the service acquires a slot only on `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. See [AutoStart](#autostart-hold-a-slot-or-acquire-on-demand). | true |
 | `EnableDetailedLogging` | Enable verbose logging | false |
 
+### Multiple Semaphores
+
+An application can use more than one semaphore, for example one lock for a nightly report and one for a data migration, or a lock and a rate limiter. Register each semaphore with a unique name by using the `AddKeyed...Semaphore` methods, and inject it with `[FromKeyedServices(name)]`:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlSemaphore("nightly-report", connectionString, options =>
+{
+    options.AutoStart = false; // MaxCount is 1 by default: a distributed lock
+});
+builder.Services.AddKeyedPostgreSqlSemaphore("data-migration", connectionString, options =>
+{
+    options.AutoStart = false;
+});
+
+public class MigrationJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public MigrationJob([FromKeyedServices("data-migration")] ISemaphoreService @lock)
+    {
+        _lock = @lock;
+    }
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+        if (scope == null)
+            return; // Another instance runs the migration.
+
+        // ...
+    }
+}
+```
+
+Each named semaphore:
+
+- has its own `ISemaphoreService`, provider instance, provider options and `SemaphoreOptions` (a named options instance, so `IOptionsMonitor<SemaphoreOptions>.Get(name)` returns them),
+- runs as its own hosted service,
+- uses its name as the `SemaphoreName`, unless you set `SemaphoreName` in the options,
+- has its own `HolderId` and its own slot: to hold or release one semaphore does not affect the others.
+
+Every provider has `AddKeyed...Semaphore` methods (`AddKeyedInMemorySemaphore`, `AddKeyedRedisSemaphore`, `AddKeyedSqlServerSemaphore` and so on). To use your own provider, call `AddKeyedSemaphore<TProvider>(name)` or `AddKeyedSemaphore(name, serviceProvider => ...)`.
+
+You can use one unkeyed semaphore (`AddXxxSemaphore`, injected as plain `ISemaphoreService`) together with any number of named semaphores. Options for the unkeyed semaphore do not apply to the named semaphores.
+
+> **Note:** A second named semaphore with the same name throws an `InvalidOperationException`. The names must be known at startup. A lock on a key that is known only at run time (for example `order:123`) is not supported.
+
 ### Semaphore vs Leader Election
 
 | Feature | Leader Election | Semaphore |
