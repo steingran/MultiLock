@@ -272,10 +272,13 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
         using FileSystemLeaderElectionProvider participant = CreateProvider();
         Directory.CreateDirectory(directoryPath);
         await using var groupLock = new FileStream(leaderFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        using var cts = new CancellationTokenSource();
 
-        LeaderElectionProviderException exception = await Should.ThrowAsync<LeaderElectionProviderException>(
-            participant.TryAcquireLeadershipAsync(ElectionGroup, "participant", NoMeta, TimeSpan.FromMinutes(5), cts.Token));
+        // The call returns once it is waiting for the group lock, so the cancellation reaches that wait.
+        Task<bool> acquire = participant.TryAcquireLeadershipAsync(ElectionGroup, "participant", NoMeta, TimeSpan.FromMinutes(5), cts.Token);
+        await cts.CancelAsync();
+
+        LeaderElectionProviderException exception = await Should.ThrowAsync<LeaderElectionProviderException>(acquire);
 
         exception.InnerException.ShouldBeAssignableTo<OperationCanceledException>();
         File.Exists(leaderFilePath).ShouldBeFalse();
@@ -290,9 +293,8 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
         (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
         var groupLock = new FileStream(leaderFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
-        // Act
+        // Act - the call returns once the release is waiting for the group lock
         Task release = leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
-        await Task.Delay(100);
         File.Delete(leaderFilePath);
         await groupLock.DisposeAsync();
         await release.WaitAsync(TimeSpan.FromSeconds(10));
