@@ -15,6 +15,9 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     private const int DeleteAttempts = 10;
     private static readonly TimeSpan DeleteRetryDelay = TimeSpan.FromMilliseconds(25);
 
+    // How long to wait before trying again to take the election group's lock file.
+    private static readonly TimeSpan GroupLockRetryDelay = TimeSpan.FromMilliseconds(10);
+
     private readonly FileSystemLeaderElectionOptions options;
     private readonly ILogger<FileSystemLeaderElectionProvider> logger;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
@@ -62,6 +65,11 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
+            // Hold the group lock while reading, checking and writing the leader file. Without it, two
+            // participants can both find no valid leader and both write the file, and both then think
+            // they are the leader until the next heartbeat of the one whose write was overwritten.
+            await using FileStream groupLock = await AcquireGroupLockAsync(filePath, cancellationToken);
+
             DateTimeOffset now = DateTimeOffset.UtcNow;
             DateTimeOffset expiryTime = now.Subtract(lockTimeout);
 
@@ -153,6 +161,13 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
         {
             if (File.Exists(filePath))
             {
+                // Hold the group lock, so that another participant cannot take over between the check
+                // below and the delete, which would then delete the new leader's file.
+                await using FileStream groupLock = await AcquireGroupLockAsync(filePath, cancellationToken);
+
+                if (!File.Exists(filePath))
+                    return;
+
                 // Verify we are the current leader before deleting
                 string content = await ReadLeaderFileAsync(filePath, cancellationToken);
                 LeaderFileContent? leader = JsonSerializer.Deserialize<LeaderFileContent>(content);
@@ -211,6 +226,11 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
+            // Hold the group lock while reading, checking and writing the leader file. Without it, the
+            // leader can read the file, another participant can take over, and the leader then writes
+            // its own ID back over the new leader's.
+            await using FileStream groupLock = await AcquireGroupLockAsync(filePath, cancellationToken);
+
             if (!File.Exists(filePath))
                 return false;
 
@@ -372,6 +392,30 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     {
         string fileName = $"{electionGroup}{options.FileExtension}";
         return Path.Combine(options.DirectoryPath, fileName);
+    }
+
+    /// <summary>
+    /// Takes the lock for the election group that <paramref name="leaderFilePath"/> belongs to. The lock is
+    /// a file next to the leader file, opened with <see cref="FileShare.None"/>. The operating system lets
+    /// only one handle hold it, across threads and processes, and releases it when the returned stream
+    /// is disposed or the process ends. Tries again until the lock is free or the operation is cancelled.
+    /// </summary>
+    private static async Task<FileStream> AcquireGroupLockAsync(string leaderFilePath, CancellationToken cancellationToken)
+    {
+        string lockFilePath = leaderFilePath + ".lock";
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return new FileStream(lockFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex) when (ex is not DirectoryNotFoundException and not PathTooLongException)
+            {
+                // Another participant holds the lock.
+                await Task.Delay(GroupLockRetryDelay, cancellationToken);
+            }
+        }
     }
 
     private void EnsureDirectoryExists()
