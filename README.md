@@ -60,7 +60,7 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 │                                                                            │
 │  ┌─────────────────────────────────┐  ┌─────────────────────────────────┐  │
 │  │  ILeaderElectionService         │  │  ISemaphoreService              │  │
-│  │  • StartAsync() / StopAsync()   │  │  • AcquireAsync()               │  │
+│  │  • StartAsync() / StopAsync()   │  │  • AcquireScopeAsync()          │  │
 │  │  • IsLeader                     │  │  • TryAcquireAsync()            │  │
 │  │  • GetLeadershipChangesAsync()  │  │  • GetStatusChangesAsync()      │  │
 │  └───────────────┬─────────────────┘  └───────────────┬─────────────────┘  │
@@ -345,7 +345,7 @@ The MultiLock framework is designed to be fully thread-safe and handle concurren
 
 #### Core Service Thread-Safety
 
-- **All public methods are thread-safe**: You can safely call `StartAsync()`, `StopAsync()`, `IsLeaderAsync()`, and other methods from multiple threads concurrently.
+- **All public methods are thread-safe**: You can safely call `StartAsync()`, `StopAsync()`, `GetCurrentLeaderAsync()`, and other methods from multiple threads concurrently.
 - **Internal state protection**: All internal state modifications are protected by appropriate synchronization mechanisms (locks, atomic operations, etc.).
 - **Safe disposal**: The service implements both `IDisposable` and `IAsyncDisposable` with proper coordination to prevent race conditions during shutdown.
 - **Callback coordination**: Timer callbacks (heartbeat and election timers) are coordinated with disposal to prevent `ObjectDisposedException` and ensure clean shutdown.
@@ -429,10 +429,13 @@ Clean failover without split-brain scenarios. Exactly one new leader is elected.
 
 ### Best Practices for Concurrent Usage
 
-1. **Use dependency injection**: Register the service as a singleton to ensure a single instance per application.
+1. **Use dependency injection**: Register the service with `AddLeaderElection<TProvider>` or a provider method such as `AddRedisLeaderElection`. These methods register `ILeaderElectionService` as a singleton, so the application has a single instance.
 
 ```csharp
-services.AddSingleton<ILeaderElectionService, LeaderElectionService>();
+services.AddLeaderElection<InMemoryLeaderElectionProvider>(options =>
+{
+    options.ElectionGroup = "my-service";
+});
 ```
 
 2. **Avoid manual synchronization**: The framework handles all necessary synchronization internally. Don't wrap calls in your own locks.
@@ -523,7 +526,7 @@ builder.Services.AddSqlServerLeaderElection(
 ### PostgreSQL Provider
 
 ```csharp
-builder.Services.AddPostgreSQLLeaderElection(
+builder.Services.AddPostgreSqlLeaderElection(
     connectionString: "Host=localhost;Database=MyApp;Username=user;Password=password;",
     options =>
     {
@@ -607,7 +610,7 @@ builder.Services.AddZooKeeperLeaderElection(
 
 **PostgreSQL with Custom Schema and Table:**
 ```csharp
-builder.Services.AddPostgreSQLLeaderElection(options =>
+builder.Services.AddPostgreSqlLeaderElection(options =>
 {
     options.ConnectionString = "Host=localhost;Database=myapp;Username=user;Password=pass";
     options.TableName = "custom_leader_election";
