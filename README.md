@@ -98,6 +98,7 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 - **Multiple Providers**: Support for various storage backends
 - **Leader Election**: First-to-acquire becomes leader strategy with automatic failover
 - **Distributed Semaphores**: Control concurrent access with configurable slot limits
+- **Distributed Lock**: A semaphore with one slot lets only one instance do the work at a time
 - **Heartbeat Monitoring**: Automatic health monitoring and failover
 - **Resilient Design**: Handles transient and persistent failures gracefully
 - **Thread-Safe**: All operations are thread-safe
@@ -223,6 +224,98 @@ public class MyBackgroundService : BackgroundService
     }
 }
 ```
+
+## Distributed Lock
+
+MultiLock gives you a distributed lock: a [distributed semaphore](#distributed-semaphores) with `MaxCount = 1`, which is the default. Only one instance of your application can hold the lock at a time. All instances that use the same backend and the same `SemaphoreName` compete for the same lock.
+
+### 1. Register the Lock
+
+```csharp
+using MultiLock;
+using MultiLock.PostgreSQL;
+
+builder.Services.AddPostgreSqlSemaphore(
+    connectionString,
+    options =>
+    {
+        options.SemaphoreName = "nightly-report"; // The name of the lock
+        options.MaxCount = 1;                     // One holder (the default)
+        options.AutoStart = false;                // Acquire only when your code asks for the lock
+    });
+```
+
+Set `AutoStart = false`. Then the service acquires the lock only when your code asks for it, and does not acquire it again after you release it. With the default (`AutoStart = true`), the service holds the lock for as long as it runs. Every provider has an `Add...Semaphore` method; see [Provider-Specific Configuration](#provider-specific-configuration-1).
+
+### 2. Acquire the Lock, Do the Work, Release the Lock
+
+`AcquireScopeAsync()` makes one attempt. It returns a scope when this instance has the lock, and `null` when another instance holds it. The lock is released when the scope is disposed.
+
+```csharp
+public class NightlyReportJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public NightlyReportJob(ISemaphoreService semaphore)
+    {
+        _lock = semaphore;
+    }
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+
+        if (scope is null)
+            return; // Another instance holds the lock and does the work
+
+        await CreateReportAsync(cancellationToken);
+    } // The lock is released here
+}
+```
+
+To wait for the lock, use `WaitForSlotAsync()` with a timeout and release the lock with `ReleaseAsync()`:
+
+```csharp
+if (!await _lock.WaitForSlotAsync(TimeSpan.FromSeconds(30), cancellationToken))
+    return; // This instance did not get the lock in 30 seconds
+
+try
+{
+    await CreateReportAsync(cancellationToken);
+}
+finally
+{
+    // Do not pass the caller's token: the lock must also be released after a cancellation
+    await _lock.ReleaseAsync(CancellationToken.None);
+}
+```
+
+`TryAcquireAsync()` with `ReleaseAsync()` in a `finally` block works the same way as `AcquireScopeAsync()`. `WaitForSlotAsync()` tries again every `AcquisitionInterval` (default 5 seconds).
+
+### Results
+
+| Result | Meaning |
+|--------|---------|
+| `AcquireScopeAsync()` returns a scope, `TryAcquireAsync()` or `WaitForSlotAsync(timeout)` returns `true` | This instance holds the lock. |
+| `AcquireScopeAsync()` returns `null`, `TryAcquireAsync()` returns `false` | Another instance holds the lock. |
+| `WaitForSlotAsync(timeout)` returns `false` | This instance did not get the lock before the timeout. Another instance holds the lock, or the backend cannot be reached. `WaitForSlotAsync()` does not throw when the backend cannot be reached: the service writes a warning to the log and tries again. |
+| `AcquireScopeAsync()` or `TryAcquireAsync()` throws an exception (not `OperationCanceledException`) | The backend cannot be reached. The service first retries `MaxRetryAttempts` times, then throws the exception of the provider. Your code must decide to skip the work or to do it without the lock. |
+
+While this instance holds the lock, the service sends a heartbeat every `HeartbeatInterval` (default 10 seconds). If the instance stops without a release, the lock becomes free after `HeartbeatTimeout` (default 30 seconds).
+
+### Limits
+
+- **One lock per application.** An application can register one semaphore, so it has one lock name. Named locks are not available yet ([#199](https://github.com/steingran/MultiLock/issues/199)). If you need more than one lock, use [named leader elections](#multiple-elections).
+- **The lock belongs to the application instance, not to the caller.** The lock keeps other instances out. It does not keep out other callers in the same instance: a second `AcquireScopeAsync()` or `TryAcquireAsync()` call in the same instance also succeeds while the first caller holds the lock, and the first release frees the lock for all of them ([#197](https://github.com/steingran/MultiLock/issues/197)). Use the lock from one place in each instance, for example a background job. If many callers in one instance need it, put a `SemaphoreSlim(1, 1)` around the calls.
+- **No fencing tokens.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. MultiLock gives no token that a database or other resource can use to refuse writes from the old holder ([#200](https://github.com/steingran/MultiLock/issues/200)). Do not use the lock as the only protection for data that must never be written by two instances at the same time. `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost.
+
+### When to Use Leader Election Instead
+
+Leader election can do the same "acquire, do the work, release" pattern with `TryAcquireLeadershipAsync()` and `StepDownAsync()`. See [Releasing Leadership and Stepping Down](#releasing-leadership-and-stepping-down). Use it when:
+
+- you need more than one lock in an application: each [named election](#multiple-elections) is a separate lock,
+- you want a result that separates "another instance holds the lock" from "the backend cannot be reached" without an exception: see `TryAcquireLeadershipWithResultAsync()` in [Acquiring Leadership on Demand](#acquiring-leadership-on-demand),
+- one instance must do the work for a long time, and another instance must take over when it fails.
 
 ## Multiple Elections
 
@@ -918,6 +1011,7 @@ builder.Services.AddFileSystemSemaphore(
 | Use case | Single leader tasks | Rate limiting, pooling |
 | Failover | Automatic re-election | Slot becomes available |
 | API | `IsLeader` property | `IsHolding` property |
+| Distributed lock | `TryAcquireLeadershipAsync()` with `StepDownAsync()` | `MaxCount = 1` with `AutoStart = false`. See [Distributed Lock](#distributed-lock). |
 
 ## Samples
 
