@@ -22,7 +22,8 @@ namespace MultiLock;
 /// </description></item>
 /// <item><description>
 /// A call for a holder that holds a slot that has not expired is a renewal. It returns the token
-/// of the slot and does not issue a new token. Heartbeats do not change the token.
+/// of the slot and does not issue a new token. Heartbeats do not change the token. Thus two
+/// processes that use the same holder ID get the same token: holder IDs must be unique.
 /// </description></item>
 /// <item><description>
 /// If the provider cannot give a correct token for an acquired slot, it returns

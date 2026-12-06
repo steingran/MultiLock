@@ -280,6 +280,22 @@ public class SemaphoreFencingTokenTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FencingToken_TwoServicesWithTheSameHolderId_ShareSlotAndToken()
+    {
+        // The store identifies a holder by its ID. Two services with the same ID are one holder:
+        // the second acquire is a renewal of the slot of the first and has the same token. This
+        // is the reason that holder IDs must be unique, and this test documents it.
+        SemaphoreService serviceA = CreateService(holderId: "same-holder");
+        SemaphoreService serviceB = CreateService(holderId: "same-holder");
+
+        (await serviceA.TryAcquireAsync()).ShouldBeTrue();
+        (await serviceB.TryAcquireAsync()).ShouldBeTrue();
+
+        serviceB.FencingToken.ShouldBe(serviceA.FencingToken.ShouldNotBeNull());
+        (await provider.GetCurrentCountAsync(semaphoreName, TimeSpan.FromMinutes(5))).ShouldBe(1);
+    }
+
+    [Fact]
     public async Task Provider_WhenSemaphoreFull_ShouldReturnNoToken()
     {
         await provider.TryAcquireWithFencingTokenAsync(semaphoreName, "holder-1", 1, noMetadata, TimeSpan.FromMinutes(5));
@@ -408,7 +424,8 @@ public class SemaphoreFencingTokenTests : IAsyncLifetime
         ISemaphoreProvider? semaphoreProvider = null,
         bool autoStart = false,
         TimeSpan? heartbeatInterval = null,
-        TimeSpan? acquisitionInterval = null)
+        TimeSpan? acquisitionInterval = null,
+        string? holderId = null)
     {
         var service = new SemaphoreService(
             semaphoreProvider ?? provider,
@@ -417,6 +434,7 @@ public class SemaphoreFencingTokenTests : IAsyncLifetime
                 SemaphoreName = semaphoreName,
                 MaxCount = 1,
                 AutoStart = autoStart,
+                HolderId = holderId,
                 HeartbeatInterval = heartbeatInterval ?? TimeSpan.FromSeconds(10),
                 // Far longer than the test runs, so that a late timer does not make a slot expire.
                 HeartbeatTimeout = TimeSpan.FromMinutes(5),

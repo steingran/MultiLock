@@ -169,6 +169,48 @@ public class AzureBlobStorageSemaphoreIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ConcurrentAcquirers_ShouldGetDistinctTokens()
+    {
+        // Arrange: several processes acquire at the same time, so that their conditional writes
+        // of the counter blob and of the holders blob conflict.
+        const int holders = 8;
+        const string semaphore = "fencing-concurrent";
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        var providers = Enumerable.Range(0, holders)
+            .Select(_ => new AzureBlobStorageSemaphoreProvider(Options.Create(options), logger))
+            .ToList();
+
+        try
+        {
+            // Act
+            SemaphoreAcquireResult[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
+                provider.TryAcquireWithFencingTokenAsync(semaphore, $"holder-{i}", holders, metadata, TimeSpan.FromMinutes(5)))));
+
+            // Assert: a caller can use all its attempts on conflicts and not acquire, which is
+            // permitted. Each caller that acquired has its own token, and a caller that comes
+            // later gets a larger token than all of them.
+            List<long> tokens = results.Where(r => r.Acquired).Select(r => r.FencingToken.ShouldNotBeNull()).ToList();
+            tokens.ShouldNotBeEmpty();
+            tokens.Distinct().Count().ShouldBe(tokens.Count);
+            results.Where(r => !r.Acquired).ShouldAllBe(r => r.FencingToken == null);
+
+            IReadOnlyList<SemaphoreHolder> stored = await providers[0].GetHoldersAsync(semaphore);
+            stored.Select(h => h.FencingToken).Order().ShouldBe(tokens.Order().Cast<long?>());
+
+            await providers[0].ReleaseAsync(semaphore, stored[0].HolderId);
+            SemaphoreAcquireResult later = await providers[0].TryAcquireWithFencingTokenAsync(
+                semaphore, "late-holder", holders, metadata, TimeSpan.FromMinutes(5));
+            later.FencingToken.ShouldNotBeNull().ShouldBeGreaterThan(tokens.Max());
+        }
+        finally
+        {
+            foreach (AzureBlobStorageSemaphoreProvider provider in providers)
+                provider.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task TryAcquireWithFencingTokenAsync_HolderFromEarlierVersion_ShouldHaveNoTokenUntilAcquiredAgain()
     {
         // Arrange: a holders blob in the format of version 2.1.0, which stored no fencing token

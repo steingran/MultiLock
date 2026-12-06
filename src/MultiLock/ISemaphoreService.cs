@@ -47,7 +47,10 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <para>
     /// The token is strictly larger than the token of each earlier acquisition of the same
     /// semaphore, by any holder, and it does not change while heartbeats renew the slot. A new
-    /// acquisition after a release or after a lost slot has a new, larger token.
+    /// acquisition after a release or after a lost slot has a new, larger token. The one exception:
+    /// if the service reported a lost slot while its record in the store had not expired, the next
+    /// acquisition renews that record and keeps its token. No other holder can have acquired a
+    /// semaphore with <see cref="MaxCount"/> = 1 in between.
     /// </para>
     /// <para>
     /// Read the token immediately after <see cref="TryAcquireAsync"/> returned true or
