@@ -53,6 +53,11 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <summary>
     /// Releases the currently held slot, if any.
     /// </summary>
+    /// <remarks>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is false, the service does not acquire a slot
+    /// again by itself after a release. When it is true, the service acquires a slot again after
+    /// <see cref="SemaphoreOptions.AcquisitionInterval"/>.
+    /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task ReleaseAsync(CancellationToken cancellationToken = default);
 
@@ -69,6 +74,10 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <summary>
     /// Waits until a slot is acquired or the operation is cancelled.
     /// </summary>
+    /// <remarks>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is false, this call makes the service try to
+    /// acquire a slot every <see cref="SemaphoreOptions.AcquisitionInterval"/> until the wait ends.
+    /// </remarks>
     /// <param name="timeout">The maximum time to wait for a slot.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>True if a slot was acquired; false if the timeout expired.</returns>
@@ -77,6 +86,10 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <summary>
     /// Waits until a slot is acquired or the operation is cancelled.
     /// </summary>
+    /// <remarks>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is false, this call makes the service try to
+    /// acquire a slot every <see cref="SemaphoreOptions.AcquisitionInterval"/> until the wait ends.
+    /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that completes when a slot is acquired.</returns>
     Task WaitForSlotAsync(CancellationToken cancellationToken = default);

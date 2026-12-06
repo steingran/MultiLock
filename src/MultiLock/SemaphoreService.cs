@@ -27,6 +27,10 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     private volatile bool isDisposed;
     private volatile int activeCallbacks;
 
+    // Number of WaitForSlotAsync calls in progress. Changed with Interlocked, so that a waiter can
+    // leave without waiting for stateLock.
+    private int activeWaiters;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="SemaphoreService"/> class.
     /// </summary>
@@ -185,7 +189,11 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             UpdateStatus(SemaphoreStatus.Waiting(Math.Max(0, currentStatus.CurrentCount - 1), options.MaxCount, null));
 
             await DisposeHeartbeatTimerAsync();
-            StartAcquisitionTimer();
+
+            // With AutoStart = false the caller controls acquisition. Do not take the slot back in
+            // the background after a release, unless a WaitForSlotAsync call is waiting for it.
+            if (ShouldAcquireInBackground)
+                StartAcquisitionTimer();
         }
         finally
         {
@@ -216,6 +224,21 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         ThrowIfDisposed();
 
+        // Register as a waiter BEFORE subscribing. If this throws (cancellation), no enumerator
+        // exists yet that would need to be cancelled and drained.
+        await BeginWaitAsync(cancellationToken);
+        try
+        {
+            await WaitForSlotCoreAsync(cancellationToken);
+        }
+        finally
+        {
+            EndWait();
+        }
+    }
+
+    private async Task WaitForSlotCoreAsync(CancellationToken cancellationToken)
+    {
         // Subscribe BEFORE checking IsHolding to close a TOCTOU window: IsHolding could
         // transition true between our check and the subscription registration, causing us
         // to miss the broadcast and wait indefinitely. GetStatusChangesAsyncCoreImpl
@@ -270,6 +293,32 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         using var timeoutCts = new CancellationTokenSource(timeout);
         // localCts combines the caller's token, the timeout, and the "already holding" early-exit.
         using var localCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        // Register as a waiter BEFORE subscribing — see WaitForSlotAsync overload for rationale.
+        try
+        {
+            await BeginWaitAsync(localCts.Token);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        try
+        {
+            return await WaitForSlotCoreAsync(timeoutCts, localCts, cancellationToken);
+        }
+        finally
+        {
+            EndWait();
+        }
+    }
+
+    private async Task<bool> WaitForSlotCoreAsync(
+        CancellationTokenSource timeoutCts,
+        CancellationTokenSource localCts,
+        CancellationToken cancellationToken)
+    {
         var subscriptionRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Subscribe BEFORE checking IsHolding — see WaitForSlotAsync overload for rationale.
@@ -438,6 +487,46 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         ObjectDisposedException.ThrowIf(isDisposed, this);
     }
 
+    /// <summary>
+    /// Gets a value indicating whether the service may acquire a slot without a direct call from
+    /// the caller. This is the case when <see cref="SemaphoreOptions.AutoStart"/> is true, or while
+    /// a <c>WaitForSlotAsync</c> call is in progress.
+    /// </summary>
+    private bool ShouldAcquireInBackground => options.AutoStart || Volatile.Read(ref activeWaiters) > 0;
+
+    /// <summary>
+    /// Registers a waiter. With AutoStart = false no acquisition timer runs, so the waiter starts
+    /// one (with an immediate first attempt) to make the wait able to complete.
+    /// </summary>
+    private async Task BeginWaitAsync(CancellationToken cancellationToken)
+    {
+        if (currentStatus.IsHolding)
+        {
+            Interlocked.Increment(ref activeWaiters);
+            return;
+        }
+
+        await stateLock.WaitAsync(cancellationToken);
+        try
+        {
+            Interlocked.Increment(ref activeWaiters);
+
+            if (!options.AutoStart && !currentStatus.IsHolding)
+                StartAcquisitionTimer(TimeSpan.Zero);
+        }
+        finally
+        {
+            stateLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Removes a waiter. This does not wait for stateLock, so a wait that timed out or was
+    /// cancelled returns immediately. With AutoStart = false, the next acquisition timer callback
+    /// sees that no caller waits for a slot and stops the timer.
+    /// </summary>
+    private void EndWait() => Interlocked.Decrement(ref activeWaiters);
+
     private async Task StartAcquisitionProcessAsync(CancellationToken cancellationToken)
     {
         await TryAcquireInternalAsync(cancellationToken);
@@ -576,13 +665,13 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             options.HeartbeatInterval);
     }
 
-    private void StartAcquisitionTimer()
+    private void StartAcquisitionTimer(TimeSpan? dueTime = null)
     {
         acquisitionTimer?.Dispose();
         acquisitionTimer = new Timer(
             AcquisitionTimerCallback,
             null,
-            options.AcquisitionInterval,
+            dueTime ?? options.AcquisitionInterval,
             options.AcquisitionInterval);
     }
 
@@ -656,10 +745,15 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
                     logger.LogWarning("Lost slot for holder {HolderId}", HolderId);
 
                     int currentCount = await provider.GetCurrentCountAsync(options.SemaphoreName, options.HeartbeatTimeout, cancellationTokenSource.Token);
-                    UpdateStatus(SemaphoreStatus.Waiting(currentCount, options.MaxCount, DateTimeOffset.UtcNow.Add(options.AcquisitionInterval)));
+                    // With AutoStart = false the service does not take a lost slot back by itself.
+                    bool acquireAgain = ShouldAcquireInBackground;
+                    DateTimeOffset? nextAttempt = acquireAgain ? DateTimeOffset.UtcNow.Add(options.AcquisitionInterval) : null;
+                    UpdateStatus(SemaphoreStatus.Waiting(currentCount, options.MaxCount, nextAttempt));
 
                     await DisposeHeartbeatTimerAsync();
-                    StartAcquisitionTimer();
+
+                    if (acquireAgain)
+                        StartAcquisitionTimer();
                 }
                 else if (options.EnableDetailedLogging)
                 {
@@ -700,6 +794,15 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
                 if (currentStatus.IsHolding)
                     return;
+
+                // With AutoStart = false the timer runs only for WaitForSlotAsync callers. When the
+                // last waiter has left, stop the timer and do not acquire a slot that no caller
+                // waits for.
+                if (!ShouldAcquireInBackground)
+                {
+                    await DisposeAcquisitionTimerAsync();
+                    return;
+                }
 
                 await TryAcquireInternalAsync(cancellationTokenSource.Token);
             }

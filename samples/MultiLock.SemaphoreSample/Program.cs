@@ -30,6 +30,10 @@ Action<SemaphoreOptions> configureSemaphore = options =>
     options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     options.HeartbeatTimeout = TimeSpan.FromSeconds(30);
     options.EnableDetailedLogging = true;
+
+    // The worker takes a slot for each request and releases it afterwards. With the default
+    // (AutoStart = true) the service would hold a slot for as long as it runs.
+    options.AutoStart = false;
 };
 
 switch (providerType)
