@@ -7,11 +7,19 @@ namespace MultiLock.InMemory;
 /// This provider is intended for testing and development scenarios only.
 /// It does not provide true distributed coordination across multiple processes or machines.
 /// </summary>
-public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
+/// <remarks>
+/// Fencing tokens come from a counter per semaphore name that this provider instance keeps in
+/// memory. The tokens are correct for all services that share the provider instance. The counter
+/// starts again when the process restarts, so do not store these tokens in a durable resource.
+/// </remarks>
+public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
 {
     private readonly ILogger<InMemorySemaphoreProvider> logger;
     // All access is serialized through @lock, so plain Dictionary is sufficient.
     private readonly Dictionary<string, Dictionary<string, SemaphoreSlotRecord>> semaphores = new();
+    // The last fencing token of each semaphore name. An entry stays when the semaphore has no
+    // holders, so that a later acquisition gets a larger token.
+    private readonly Dictionary<string, long> lastFencingTokens = new();
     private readonly object @lock = new();
     private volatile bool isDisposed;
 
@@ -25,7 +33,21 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
     }
 
     /// <inheritdoc />
-    public Task<bool> TryAcquireAsync(
+    public async Task<bool> TryAcquireAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
         string semaphoreName,
         string holderId,
         int maxCount,
@@ -63,13 +85,15 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
             if (holders.TryGetValue(holderId, out SemaphoreSlotRecord? existingSlot))
             {
                 // Renew the existing slot
-                var renewedSlot = new SemaphoreSlotRecord(holderId, existingSlot.AcquiredAt, now, new Dictionary<string, string>(metadata));
+                var renewedSlot = new SemaphoreSlotRecord(
+                    holderId, existingSlot.AcquiredAt, now, new Dictionary<string, string>(metadata), existingSlot.FencingToken);
                 holders[holderId] = renewedSlot;
 
                 logger.LogDebug("Renewed existing slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
 
-                return Task.FromResult(true);
+                // A renewal keeps the token of the slot.
+                return Task.FromResult(SemaphoreAcquireResult.Success(existingSlot.FencingToken));
             }
 
             // Check if there's room for a new slot
@@ -78,17 +102,20 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
                 logger.LogDebug("Semaphore {SemaphoreName} is full ({CurrentCount}/{MaxCount}). Cannot acquire slot for holder {HolderId}",
                     semaphoreName, holders.Count, maxCount, holderId);
 
-                return Task.FromResult(false);
+                return Task.FromResult(SemaphoreAcquireResult.NotAcquired);
             }
 
-            // Acquire a new slot
-            var newSlot = new SemaphoreSlotRecord(holderId, now, now, new Dictionary<string, string>(metadata));
+            // Acquire a new slot. Each new slot gets the next token of this semaphore name.
+            long fencingToken = lastFencingTokens.GetValueOrDefault(semaphoreName) + 1;
+            lastFencingTokens[semaphoreName] = fencingToken;
+
+            var newSlot = new SemaphoreSlotRecord(holderId, now, now, new Dictionary<string, string>(metadata), fencingToken);
             holders[holderId] = newSlot;
 
             logger.LogInformation("Successfully acquired slot for holder {HolderId} in semaphore {SemaphoreName} ({CurrentCount}/{MaxCount})",
                 holderId, semaphoreName, holders.Count, maxCount);
 
-            return Task.FromResult(true);
+            return Task.FromResult(SemaphoreAcquireResult.Success(fencingToken));
         }
     }
 
@@ -153,7 +180,8 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
                 holderId,
                 existingSlot.AcquiredAt,
                 DateTimeOffset.UtcNow,
-                new Dictionary<string, string>(metadata));
+                new Dictionary<string, string>(metadata),
+                existingSlot.FencingToken);
 
             holders[holderId] = updatedSlot;
 
@@ -203,7 +231,10 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
                 return Task.FromResult<IReadOnlyList<SemaphoreHolder>>(Array.Empty<SemaphoreHolder>());
 
             List<SemaphoreHolder> result = holders.Values
-                .Select(slot => new SemaphoreHolder(slot.HolderId, slot.AcquiredAt, slot.LastHeartbeat, slot.Metadata))
+                .Select(slot => new SemaphoreHolder(slot.HolderId, slot.AcquiredAt, slot.LastHeartbeat, slot.Metadata)
+                {
+                    FencingToken = slot.FencingToken
+                })
                 .ToList();
 
             return Task.FromResult<IReadOnlyList<SemaphoreHolder>>(result);

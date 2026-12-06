@@ -9,7 +9,8 @@ namespace MultiLock.IntegrationTests;
 [Collection("ZooKeeper")]
 public class ZooKeeperSemaphoreIntegrationTests : IAsyncLifetime
 {
-    private const string ConnectionString = "localhost:2181";
+    private static readonly string ConnectionString =
+        Environment.GetEnvironmentVariable("MULTILOCK_ZOOKEEPER_CONNECTION") ?? "localhost:2181";
     private readonly ILoggerFactory loggerFactory;
     private readonly ILogger<ZooKeeperSemaphoreProvider> logger;
     private readonly string rootPath;
@@ -153,6 +154,17 @@ public class ZooKeeperSemaphoreIntegrationTests : IAsyncLifetime
         // Assert
         isHoldingBefore.ShouldBeFalse();
         isHoldingAfter.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes, each with its own ZooKeeper session.
+        var options = CreateOptions();
+        await using var provider1 = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        await using var provider2 = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(provider1, provider2, "fencing-semaphore");
     }
 
     private ZooKeeperSemaphoreOptions CreateOptions() => new()

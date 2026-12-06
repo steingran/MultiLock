@@ -35,6 +35,34 @@ public sealed class SemaphoreAcquisition : IAsyncDisposable, IDisposable
         DateTimeOffset acquiredAt,
         IReadOnlyDictionary<string, string> metadata,
         ILogger? logger = null)
+        : this(provider, semaphoreName, holderId, acquiredAt, metadata, fencingToken: null, logger)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SemaphoreAcquisition"/> class that releases
+    /// directly through the supplied provider and carries the fencing token of the slot.
+    /// </summary>
+    /// <param name="provider">The semaphore provider.</param>
+    /// <param name="semaphoreName">The name of the semaphore.</param>
+    /// <param name="holderId">The holder ID.</param>
+    /// <param name="acquiredAt">The time the slot was acquired.</param>
+    /// <param name="metadata">The metadata associated with the holder.</param>
+    /// <param name="fencingToken">
+    /// The fencing token that the provider returned for the slot (see
+    /// <see cref="IFencingTokenSemaphoreProvider"/>), or <see langword="null"/> if no token is available.
+    /// </param>
+    /// <param name="logger">An optional logger used to report release failures during disposal.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="provider"/> or <paramref name="metadata"/> is null.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="semaphoreName"/> or <paramref name="holderId"/> is null or whitespace.</exception>
+    public SemaphoreAcquisition(
+        ISemaphoreProvider provider,
+        string semaphoreName,
+        string holderId,
+        DateTimeOffset acquiredAt,
+        IReadOnlyDictionary<string, string> metadata,
+        long? fencingToken,
+        ILogger? logger)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentException.ThrowIfNullOrWhiteSpace(semaphoreName);
@@ -44,6 +72,7 @@ public sealed class SemaphoreAcquisition : IAsyncDisposable, IDisposable
         HolderId = holderId;
         AcquiredAt = acquiredAt;
         Metadata = metadata;
+        FencingToken = fencingToken;
         this.logger = logger;
         releaseAsync = () => new ValueTask(provider.ReleaseAsync(semaphoreName, holderId));
     }
@@ -54,12 +83,14 @@ public sealed class SemaphoreAcquisition : IAsyncDisposable, IDisposable
         string holderId,
         DateTimeOffset acquiredAt,
         IReadOnlyDictionary<string, string> metadata,
+        long? fencingToken,
         Func<ValueTask> releaseAsync,
         ILogger? logger)
     {
         HolderId = holderId;
         AcquiredAt = acquiredAt;
         Metadata = metadata;
+        FencingToken = fencingToken;
         this.releaseAsync = releaseAsync;
         this.logger = logger;
     }
@@ -78,6 +109,26 @@ public sealed class SemaphoreAcquisition : IAsyncDisposable, IDisposable
     /// Gets the metadata associated with the holder.
     /// </summary>
     public IReadOnlyDictionary<string, string> Metadata { get; }
+
+    /// <summary>
+    /// Gets the fencing token of this acquisition, or <see langword="null"/> if the provider
+    /// cannot supply a token.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The token is strictly larger than the token of each earlier acquisition of the same
+    /// semaphore, by any holder. It is the token of this acquisition only: it does not change
+    /// while heartbeats renew the slot, and it stays the same after the slot is lost or this
+    /// object is disposed.
+    /// </para>
+    /// <para>
+    /// The slot is a lease. If this process is paused for longer than the heartbeat timeout,
+    /// another holder can acquire the slot while this code continues to run. To make the
+    /// protected operation safe, send the token with each write and let the resource refuse a
+    /// write whose token is smaller than the largest token that it has stored.
+    /// </para>
+    /// </remarks>
+    public long? FencingToken { get; }
 
     /// <summary>
     /// Gets a value indicating whether the acquisition has been disposed.

@@ -23,8 +23,16 @@ namespace MultiLock.ZooKeeper;
 /// the slot is lost immediately; the next <see cref="UpdateHeartbeatAsync"/> call detects this
 /// (its node no longer exists) and reports the slot as lost so the service re-acquires.
 /// Tune the configured session timeout to match the desired failure-detection window.
+/// <para>
+/// The fencing token of a slot is the <c>czxid</c> of the holder's znode: the ZooKeeper
+/// transaction ID of the create operation. ZooKeeper gives each change in the ensemble a larger
+/// transaction ID, also after a leader election, so the tokens of one semaphore have gaps. The
+/// <c>czxid</c> of a node does not change when heartbeats update the node. With <c>maxCount</c> = 1
+/// a later acquisition always has a larger token. With a larger <c>maxCount</c>, two acquisitions
+/// that overlap in time can complete in the opposite order of their tokens.
+/// </para>
 /// </remarks>
-public sealed class ZooKeeperSemaphoreProvider : Watcher, ISemaphoreProvider, IAsyncDisposable
+public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphoreProvider, IAsyncDisposable
 {
     private readonly ZooKeeperSemaphoreOptions options;
     private readonly ILogger<ZooKeeperSemaphoreProvider> logger;
@@ -61,6 +69,20 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, ISemaphoreProvider, IA
         TimeSpan slotTimeout,
         CancellationToken cancellationToken = default)
     {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
@@ -85,7 +107,8 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, ISemaphoreProvider, IA
                     // Already holding a slot
                     logger.LogDebug("Holder {HolderId} already has a slot in semaphore {SemaphoreName}",
                         holderId, semaphoreName);
-                    return true;
+                    // A renewal keeps the token of the slot: the czxid of a node does not change.
+                    return SemaphoreAcquireResult.Success(stat.getCzxid());
                 }
                 // Node doesn't exist anymore, remove from tracking
                 RemoveNode(semaphoreName, holderId);
@@ -97,7 +120,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, ISemaphoreProvider, IA
             {
                 logger.LogDebug("Semaphore {SemaphoreName} is full ({Count}/{MaxCount})",
                     semaphoreName, children.Children.Count, maxCount);
-                return false;
+                return SemaphoreAcquireResult.NotAcquired;
             }
 
             // Create ephemeral sequential node
@@ -132,12 +155,23 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, ISemaphoreProvider, IA
                 }
                 logger.LogDebug("Semaphore {SemaphoreName} became full during acquisition (position={Position}), releasing slot",
                     semaphoreName, position);
-                return false;
+                return SemaphoreAcquireResult.NotAcquired;
+            }
+
+            // The fencing token is the transaction ID of the create operation of our node.
+            Stat? createdStat = await zooKeeper.existsAsync(createdPath);
+            if (createdStat == null)
+            {
+                // The node was deleted after the position check (the session ended): the slot is not held.
+                RemoveNode(semaphoreName, holderId);
+                logger.LogDebug("Holder node for {HolderId} in semaphore {SemaphoreName} disappeared during acquisition",
+                    holderId, semaphoreName);
+                return SemaphoreAcquireResult.NotAcquired;
             }
 
             logger.LogInformation("Holder {HolderId} acquired slot in semaphore {SemaphoreName} (position {Position}/{MaxCount})",
                 holderId, semaphoreName, position + 1, maxCount);
-            return true;
+            return SemaphoreAcquireResult.Success(createdStat.getCzxid());
         }
         catch (KeeperException.SessionExpiredException ex)
         {
@@ -326,7 +360,10 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, ISemaphoreProvider, IA
                             holderData.HolderId,
                             holderData.AcquiredAt,
                             holderData.LastHeartbeat,
-                            holderData.Metadata));
+                            holderData.Metadata)
+                        {
+                            FencingToken = result.Stat.getCzxid()
+                        });
                     }
                 }
                 catch (KeeperException.NoNodeException)

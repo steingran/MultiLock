@@ -40,6 +40,31 @@ public interface ISemaphoreService : IAsyncDisposable
     bool IsHolding { get; }
 
     /// <summary>
+    /// Gets the fencing token of the slot that this participant holds, or <see langword="null"/>
+    /// when the participant holds no slot or the provider cannot supply a token.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The token is strictly larger than the token of each earlier acquisition of the same
+    /// semaphore, by any holder, and it does not change while heartbeats renew the slot. A new
+    /// acquisition after a release or after a lost slot has a new, larger token.
+    /// </para>
+    /// <para>
+    /// Read the token immediately after <see cref="TryAcquireAsync"/> returned true or
+    /// <c>WaitForSlotAsync</c> completed, keep the value, and send it with each write to the
+    /// protected resource. Do not read this property again before each write: after the slot is
+    /// lost and acquired again it returns the token of the new acquisition. A
+    /// <see cref="SemaphoreAcquisition"/> from <see cref="AcquireScopeAsync"/> keeps the token of
+    /// its own acquisition in <see cref="SemaphoreAcquisition.FencingToken"/>.
+    /// </para>
+    /// <para>
+    /// The default implementation returns <see cref="SemaphoreStatus.FencingToken"/> of
+    /// <see cref="CurrentStatus"/>.
+    /// </para>
+    /// </remarks>
+    long? FencingToken => CurrentStatus.FencingToken;
+
+    /// <summary>
     /// Gets the unique identifier of this participant.
     /// </summary>
     string HolderId { get; }

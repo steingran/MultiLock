@@ -9,8 +9,18 @@ namespace MultiLock.FileSystem;
 /// File System implementation of the semaphore provider.
 /// Uses files in a directory to track semaphore holders.
 /// </summary>
-public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
+/// <remarks>
+/// Fencing tokens come from a counter file (<c>.fencing-token</c>) in the directory of the
+/// semaphore. The provider reads and writes the file while it holds the lock file of the
+/// semaphore, and it replaces the file atomically. The file stays when the semaphore has no
+/// holders. Do not delete it: without the file the tokens start again at 1. If the file cannot be
+/// read, the provider continues to work and the token is <see langword="null"/>.
+/// </remarks>
+public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
 {
+    internal const string LockFileName = ".lock";
+    internal const string FencingTokenFileName = ".fencing-token";
+
     private readonly FileSystemSemaphoreOptions options;
     private readonly ILogger<FileSystemSemaphoreProvider> logger;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
@@ -42,6 +52,20 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
         TimeSpan slotTimeout,
         CancellationToken cancellationToken = default)
     {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
@@ -60,7 +84,7 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
             // C# monitor and has no cross-process effect. The lock file is held open with
             // FileShare.None for the duration of the critical section; closing/disposing the
             // FileStream releases the OS lock automatically.
-            string lockFilePath = Path.Combine(semaphoreDir, ".lock");
+            string lockFilePath = Path.Combine(semaphoreDir, LockFileName);
             await using FileStream lockFile = await AcquireLockFileAsync(lockFilePath, cancellationToken);
 
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -81,7 +105,8 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
                     WriteHolderFile(holderFilePath, existingHolder);
                     logger.LogInformation("Renewed slot for holder {HolderId} in semaphore {SemaphoreName}",
                         holderId, semaphoreName);
-                    return true;
+                    // A renewal keeps the token of the slot.
+                    return SemaphoreAcquireResult.Success(existingHolder.FencingToken);
                 }
             }
 
@@ -92,8 +117,12 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
             {
                 logger.LogDebug("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName} - full ({CurrentCount}/{MaxCount})",
                     holderId, semaphoreName, currentCount, maxCount);
-                return false;
+                return SemaphoreAcquireResult.NotAcquired;
             }
+
+            // Take the next fencing token before the holder file is written. If the process stops
+            // between the two writes, one token is not used, and that is safe.
+            long? fencingToken = TakeNextFencingToken(semaphoreDir, semaphoreName);
 
             // Create new holder file
             var holderContent = new HolderFileContent
@@ -101,13 +130,14 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
                 HolderId = holderId,
                 AcquiredAt = now,
                 LastHeartbeat = now,
-                Metadata = new Dictionary<string, string>(metadata)
+                Metadata = new Dictionary<string, string>(metadata),
+                FencingToken = fencingToken
             };
 
             WriteHolderFile(holderFilePath, holderContent);
             logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
-            return true;
+            return SemaphoreAcquireResult.Success(fencingToken);
         }
         catch (Exception ex)
         {
@@ -159,7 +189,7 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
 
             // Use the same per-semaphore OS lock file as TryAcquireAsync to prevent
             // cross-process races between concurrent Release / Heartbeat / Acquire calls.
-            string lockFilePath = Path.Combine(semaphoreDir, ".lock");
+            string lockFilePath = Path.Combine(semaphoreDir, LockFileName);
             await using FileStream lockFile = await AcquireLockFileAsync(lockFilePath, cancellationToken);
 
             string holderFilePath = GetHolderFilePath(semaphoreDir, holderId);
@@ -212,7 +242,7 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
 
             // Use the same per-semaphore OS lock file as TryAcquireAsync to prevent
             // cross-process races between concurrent Heartbeat / Release / Acquire calls.
-            string lockFilePath = Path.Combine(semaphoreDir, ".lock");
+            string lockFilePath = Path.Combine(semaphoreDir, LockFileName);
             await using FileStream lockFile = await AcquireLockFileAsync(lockFilePath, cancellationToken);
 
             string holderFilePath = GetHolderFilePath(semaphoreDir, holderId);
@@ -294,11 +324,16 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
                     return [];
 
                 var holders = new List<SemaphoreHolder>();
-                foreach (string filePath in Directory.GetFiles(semaphoreDir, $"*{options.FileExtension}"))
+                foreach (string filePath in GetHolderFiles(semaphoreDir))
                 {
                     HolderFileContent? holder = ReadHolderFile(filePath);
                     if (holder != null)
-                        holders.Add(new SemaphoreHolder(holder.HolderId, holder.AcquiredAt, holder.LastHeartbeat, holder.Metadata));
+                    {
+                        holders.Add(new SemaphoreHolder(holder.HolderId, holder.AcquiredAt, holder.LastHeartbeat, holder.Metadata)
+                        {
+                            FencingToken = holder.FencingToken
+                        });
+                    }
                 }
                 return holders;
             }
@@ -436,7 +471,7 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
         if (!Directory.Exists(semaphoreDir))
             return;
 
-        foreach (string filePath in Directory.GetFiles(semaphoreDir, $"*{options.FileExtension}"))
+        foreach (string filePath in GetHolderFiles(semaphoreDir))
         {
             try
             {
@@ -466,7 +501,54 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
     {
         if (!Directory.Exists(semaphoreDir))
             return 0;
-        return Directory.GetFiles(semaphoreDir, $"*{options.FileExtension}").Length;
+        return GetHolderFiles(semaphoreDir).Length;
+    }
+
+    // Returns the holder files of a semaphore. The lock file and the fencing token file are not
+    // holder files, also when the configured file extension matches their names. This is
+    // important for the cleanup, which deletes a holder file that it cannot parse.
+    private string[] GetHolderFiles(string semaphoreDir)
+    {
+        return Directory.GetFiles(semaphoreDir, $"*{options.FileExtension}")
+            .Where(filePath =>
+            {
+                string fileName = Path.GetFileName(filePath);
+                return !string.Equals(fileName, LockFileName, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(fileName, FencingTokenFileName, StringComparison.OrdinalIgnoreCase);
+            })
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Increments the fencing token counter of a semaphore and returns the new value. The caller
+    /// must hold the lock file of the semaphore.
+    /// </summary>
+    /// <returns>
+    /// The new token, or null if the counter file exists but cannot be read. The file is then left
+    /// as it is: the provider does not start the counter again, because a token that is not larger
+    /// than an earlier token is worse than no token.
+    /// </returns>
+    private long? TakeNextFencingToken(string semaphoreDir, string semaphoreName)
+    {
+        string counterPath = Path.Combine(semaphoreDir, FencingTokenFileName);
+
+        long lastToken = 0;
+        if (File.Exists(counterPath))
+        {
+            string content = File.ReadAllText(counterPath).Trim();
+            if (!long.TryParse(content, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out lastToken)
+                || lastToken == long.MaxValue)
+            {
+                logger.LogError(
+                    "The fencing token file {FilePath} of semaphore {SemaphoreName} does not contain a valid number. Fencing tokens are not available until the file is repaired",
+                    counterPath, semaphoreName);
+                return null;
+            }
+        }
+
+        long nextToken = lastToken + 1;
+        WriteFileAtomically(counterPath, nextToken.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return nextToken;
     }
 
     private int CountActiveHolders(string semaphoreDir, DateTimeOffset expiryTime)
@@ -474,7 +556,7 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
         if (!Directory.Exists(semaphoreDir))
             return 0;
 
-        return Directory.GetFiles(semaphoreDir, $"*{options.FileExtension}")
+        return GetHolderFiles(semaphoreDir)
             .Select(ReadHolderFile)
             .Count(holder => holder != null && holder.LastHeartbeat >= expiryTime);
     }
@@ -495,7 +577,11 @@ public sealed class FileSystemSemaphoreProvider : ISemaphoreProvider
     private static void WriteHolderFile(string filePath, HolderFileContent content)
     {
         string json = JsonSerializer.Serialize(content, new JsonSerializerOptions { WriteIndented = true });
+        WriteFileAtomically(filePath, json);
+    }
 
+    private static void WriteFileAtomically(string filePath, string json)
+    {
         // Write atomically: serialise into a uniquely-named temp file in the same directory,
         // flush it to disk, then atomically replace the target via File.Move(overwrite: true)
         // (MoveFileEx with REPLACE_EXISTING). A crash mid-write can only ever leave behind a

@@ -14,6 +14,16 @@ public sealed record SemaphoreHolder(
     IReadOnlyDictionary<string, string> Metadata)
 {
     /// <summary>
+    /// Gets the fencing token of the holder's slot, or <see langword="null"/> if the provider
+    /// cannot supply a token for this slot.
+    /// </summary>
+    /// <remarks>
+    /// The Consul provider does not report the tokens of holders, and a slot that an earlier
+    /// version of this library acquired has no token.
+    /// </remarks>
+    public long? FencingToken { get; init; }
+
+    /// <summary>
     /// Determines whether the holder's slot is still healthy based on the specified timeout.
     /// </summary>
     /// <param name="timeout">The timeout duration after which a slot is considered unhealthy.</param>

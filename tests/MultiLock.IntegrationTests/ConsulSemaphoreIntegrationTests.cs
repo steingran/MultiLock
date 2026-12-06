@@ -9,7 +9,8 @@ namespace MultiLock.IntegrationTests;
 [Collection("Consul")]
 public class ConsulSemaphoreIntegrationTests : IAsyncLifetime
 {
-    private const string Address = "http://localhost:8500";
+    private static readonly string Address =
+        Environment.GetEnvironmentVariable("MULTILOCK_CONSUL_ADDRESS") ?? "http://localhost:8500";
     private readonly ILoggerFactory loggerFactory;
     private readonly ILogger<ConsulSemaphoreProvider> logger;
     private readonly string keyPrefix;
@@ -195,6 +196,20 @@ public class ConsulSemaphoreIntegrationTests : IAsyncLifetime
             foreach (ConsulSemaphoreProvider provider in providers)
                 await provider.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes, each with its own Consul sessions.
+        var options = CreateOptions();
+        await using var provider1 = new ConsulSemaphoreProvider(Options.Create(options), logger);
+        await using var provider2 = new ConsulSemaphoreProvider(Options.Create(options), logger);
+
+        // A new holder ID for each acquisition: Consul refuses a holder key for the lock delay
+        // after its session was destroyed. GetHoldersAsync of this provider reports no tokens.
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(
+            provider1, provider2, "fencing-semaphore", reuseHolderIds: false, holdersReportTokens: false);
     }
 
     private ConsulSemaphoreOptions CreateOptions() => new()
