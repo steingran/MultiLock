@@ -142,7 +142,9 @@ public interface ISemaphoreService : IAsyncDisposable
     /// When the wait completes with success, the caller is the owner of the slot and must release it
     /// with <see cref="ReleaseAsync"/>. If another caller in this process holds the slot, the call
     /// waits until that caller releases it. When more than one caller waits, one of them gets the
-    /// slot after each release; the order is not specified.
+    /// slot after each release; the order is not specified. Do not call this from code that already
+    /// holds the slot: the service cannot identify callers, so that wait does not complete until
+    /// the slot is released.
     /// </para>
     /// <para>
     /// When <see cref="SemaphoreOptions.AutoStart"/> is true, the wait completes when the service
@@ -164,7 +166,9 @@ public interface ISemaphoreService : IAsyncDisposable
     /// When the wait completes with success, the caller is the owner of the slot and must release it
     /// with <see cref="ReleaseAsync"/>. If another caller in this process holds the slot, the call
     /// waits until that caller releases it. When more than one caller waits, one of them gets the
-    /// slot after each release; the order is not specified.
+    /// slot after each release; the order is not specified. Do not call this from code that already
+    /// holds the slot: the service cannot identify callers, so that wait does not complete until
+    /// the slot is released.
     /// </para>
     /// <para>
     /// When <see cref="SemaphoreOptions.AutoStart"/> is true, the wait completes when the service
