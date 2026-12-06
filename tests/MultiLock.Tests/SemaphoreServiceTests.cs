@@ -176,12 +176,23 @@ public class SemaphoreServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task WaitForSlotAsync_WhenAlreadyHolding_ShouldReturnImmediately()
+    public async Task WaitForSlotAsync_WithAutoStartTrue_WhenAlreadyHolding_ShouldReturnImmediately()
     {
-        service = CreateService("test-semaphore", 3);
-        await service.TryAcquireAsync();
-        // Should return immediately without subscribing to events
-        await service.WaitForSlotAsync();
+        // With AutoStart = true the slot belongs to the service, so a wait completes while the
+        // service holds it. (With AutoStart = false a wait does not complete while another caller
+        // owns the slot; see WaitForSlotAsync_WithAutoStartFalse_WhileAnotherCallerHoldsTheSlot_WaitsUntilRelease.)
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = "test-semaphore",
+            MaxCount = 3,
+            AutoStart = true,
+            HeartbeatTimeout = TimeSpan.FromMinutes(5)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        service.IsHolding.ShouldBeTrue();
+
+        await service.WaitForSlotAsync().WaitAsync(TimeSpan.FromSeconds(5));
         service.IsHolding.ShouldBeTrue();
     }
 
@@ -190,17 +201,14 @@ public class SemaphoreServiceTests : IAsyncLifetime
     {
         service = CreateService("test-semaphore", 3);
 
-        // WaitForSlotAsync calls GetStatusChangesAsync internally. The implementation
-        // of GetStatusChangesAsyncCoreImpl registers the subscriber channel into
-        // subscriberChannels synchronously (before any await), so by the time the
-        // returned Task<bool> suspends the subscription is already in place.
-        // Calling TryAcquireAsync immediately after is therefore safe with no delay.
-        Task<bool> waitTask = service.WaitForSlotAsync(TimeSpan.FromSeconds(5));
+        // The wait acquires the slot itself and becomes its owner.
+        bool result = await service.WaitForSlotAsync(TimeSpan.FromSeconds(5));
 
-        await service.TryAcquireAsync();
-
-        bool result = await waitTask;
         result.ShouldBeTrue();
+        service.IsHolding.ShouldBeTrue();
+
+        // The slot belongs to the caller that waited, so another caller does not get it.
+        (await service.TryAcquireAsync()).ShouldBeFalse();
     }
 
     [Fact]
@@ -423,12 +431,14 @@ public class SemaphoreServiceTests : IAsyncLifetime
     [Fact]
     public async Task WaitForSlotAsync_WhenSlotBecomesAvailable_ReturnsOnceAcquired()
     {
-        // Arrange: not holding yet; begin waiting (subscription is registered synchronously).
-        service = CreateService("test-semaphore", 1);
+        // Arrange: another holder has the only slot, so the wait cannot complete yet.
+        const string semaphore = "test-semaphore";
+        await provider.TryAcquireAsync(semaphore, "other-holder", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+        service = CreateManualService(semaphore);
         Task waitTask = service.WaitForSlotAsync();
 
-        // Act: acquiring broadcasts an AcquiredSlot transition that the waiter observes.
-        (await service.TryAcquireAsync()).ShouldBeTrue();
+        // Act: the slot becomes free.
+        await provider.ReleaseAsync(semaphore, "other-holder");
 
         // Assert: the wait completes promptly rather than blocking forever.
         await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
@@ -790,6 +800,280 @@ public class SemaphoreServiceTests : IAsyncLifetime
 
         await acquireCts.CancelAsync();
         await Should.ThrowAsync<OperationCanceledException>(() => blockedAcquire);
+    }
+
+    [Fact]
+    public async Task AcquireScopeAsync_WithAutoStartFalse_SecondCallerGetsNullWhileFirstHoldsTheSlot()
+    {
+        // Arrange
+        const string semaphore = "caller-second-scope-semaphore";
+        service = CreateManualService(semaphore);
+
+        // Act
+        SemaphoreAcquisition? first = await service.AcquireScopeAsync();
+        SemaphoreAcquisition? second = await service.AcquireScopeAsync();
+        bool third = await service.TryAcquireAsync();
+
+        // Assert: only the first caller owns the slot.
+        first.ShouldNotBeNull();
+        second.ShouldBeNull();
+        third.ShouldBeFalse();
+        service.IsHolding.ShouldBeTrue();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(1);
+
+        await first.DisposeAsync();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AcquireScopeAsync_WithAutoStartFalse_ConcurrentCallers_OnlyOneGetsAScope()
+    {
+        service = CreateManualService("caller-concurrent-scope-semaphore");
+
+        for (int round = 0; round < 25; round++)
+        {
+            // Arrange: all callers start together.
+            using var start = new ManualResetEventSlim(false);
+            Task<SemaphoreAcquisition?>[] callers = Enumerable.Range(0, 20)
+                .Select(_ => Task.Run(async () =>
+                {
+                    start.Wait();
+                    return await service.AcquireScopeAsync();
+                }))
+                .ToArray();
+
+            // Act
+            start.Set();
+            SemaphoreAcquisition?[] scopes = await Task.WhenAll(callers).WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Assert
+            scopes.Count(scope => scope is not null).ShouldBe(1);
+            service.IsHolding.ShouldBeTrue();
+
+            await scopes.Single(scope => scope is not null)!.DisposeAsync();
+            service.IsHolding.ShouldBeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task AcquireScopeAsync_WithAutoStartFalse_DisposeOfAnOldScopeDoesNotReleaseTheSlotOfTheNextCaller()
+    {
+        // Arrange: the first caller releases with ReleaseAsync and keeps its scope object.
+        const string semaphore = "caller-old-scope-semaphore";
+        service = CreateManualService(semaphore);
+        SemaphoreAcquisition? first = await service.AcquireScopeAsync();
+        first.ShouldNotBeNull();
+        await service.ReleaseAsync();
+
+        SemaphoreAcquisition? second = await service.AcquireScopeAsync();
+        second.ShouldNotBeNull();
+
+        // Act
+        await first.DisposeAsync();
+
+        // Assert: the second caller still holds the slot.
+        service.IsHolding.ShouldBeTrue();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(1);
+        (await service.AcquireScopeAsync()).ShouldBeNull();
+
+        await second.DisposeAsync();
+        service.IsHolding.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task AcquireScopeAsync_WithAutoStartFalse_DisposeTwice_ReleasesOnlyOnce()
+    {
+        // Arrange
+        const string semaphore = "caller-double-dispose-semaphore";
+        service = CreateManualService(semaphore);
+        SemaphoreAcquisition? first = await service.AcquireScopeAsync();
+        first.ShouldNotBeNull();
+        await first.DisposeAsync();
+
+        SemaphoreAcquisition? second = await service.AcquireScopeAsync();
+        second.ShouldNotBeNull();
+
+        // Act: the second dispose (async and sync) must not release the slot of the next caller.
+        await first.DisposeAsync();
+        // ReSharper disable once MethodHasAsyncOverload
+        first.Dispose();
+
+        // Assert
+        service.IsHolding.ShouldBeTrue();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_WhileAnotherCallerHoldsTheSlot_WaitsUntilRelease()
+    {
+        // Arrange: the first caller owns the slot.
+        service = CreateManualService("caller-wait-semaphore");
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+
+        // Act and assert: a short wait does not get the slot.
+        (await service.WaitForSlotAsync(TimeSpan.FromMilliseconds(150))).ShouldBeFalse();
+        service.IsHolding.ShouldBeTrue();
+
+        Task<bool> timedWait = service.WaitForSlotAsync(TimeSpan.FromSeconds(30));
+        await Task.Delay(150);
+        timedWait.IsCompleted.ShouldBeFalse();
+
+        // Act: the first caller releases.
+        await service.ReleaseAsync();
+
+        // Assert: the waiter now owns the slot, and no other caller can take it.
+        (await timedWait.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue();
+        service.IsHolding.ShouldBeTrue();
+        (await service.TryAcquireAsync()).ShouldBeFalse();
+
+        // The overload without a timeout has the same behaviour.
+        Task untimedWait = service.WaitForSlotAsync();
+        await Task.Delay(150);
+        untimedWait.IsCompleted.ShouldBeFalse();
+
+        await service.ReleaseAsync();
+        await untimedWait.WaitAsync(TimeSpan.FromSeconds(10));
+        service.IsHolding.ShouldBeTrue();
+        (await service.AcquireScopeAsync()).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_ManyWaiters_GetTheSlotOneAtATime()
+    {
+        // Arrange
+        service = CreateManualService("caller-many-waiters-semaphore");
+        const int callerCount = 8;
+        int insideProtectedCode = 0;
+        int maxInsideProtectedCode = 0;
+        int completed = 0;
+
+        // Act: each caller waits for the slot, does some work and releases.
+        Task[] callers = Enumerable.Range(0, callerCount)
+            .Select(_ => Task.Run(async () =>
+            {
+                await service.WaitForSlotAsync();
+                int inside = Interlocked.Increment(ref insideProtectedCode);
+                InterlockedMax(ref maxInsideProtectedCode, inside);
+                await Task.Delay(10);
+                Interlocked.Decrement(ref insideProtectedCode);
+                Interlocked.Increment(ref completed);
+                await service.ReleaseAsync();
+            }))
+            .ToArray();
+
+        await Task.WhenAll(callers).WaitAsync(TimeSpan.FromSeconds(60));
+
+        // Assert
+        completed.ShouldBe(callerCount);
+        maxInsideProtectedCode.ShouldBe(1);
+        service.IsHolding.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartFalse_StartedWhileOwnerReleases_AlwaysCompletes()
+    {
+        service = CreateManualService("caller-release-race-semaphore");
+
+        for (int round = 0; round < 50; round++)
+        {
+            // Arrange
+            (await service.TryAcquireAsync()).ShouldBeTrue();
+
+            // Act: the wait starts at the same time as the release of the owner.
+            Task<bool> wait = Task.Run(() => service.WaitForSlotAsync(TimeSpan.FromSeconds(30)));
+            Task release = Task.Run(() => service.ReleaseAsync());
+
+            // Assert: the waiter gets the slot in each order of the two calls.
+            await release.WaitAsync(TimeSpan.FromSeconds(10));
+            (await wait.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue();
+            service.IsHolding.ShouldBeTrue();
+
+            await service.ReleaseAsync();
+            service.IsHolding.ShouldBeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_WithAutoStartFalse_AfterReleaseAnotherCallerCanAcquire()
+    {
+        // Arrange
+        service = CreateManualService("caller-release-semaphore");
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+        (await service.TryAcquireAsync()).ShouldBeFalse();
+
+        // Act
+        await service.ReleaseAsync();
+        await service.ReleaseAsync(); // no slot is held: no-op
+
+        // Assert
+        service.IsHolding.ShouldBeFalse();
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task HeartbeatLost_WithAutoStartFalse_OldScopeDoesNotReleaseTheSlotOfTheNextCaller()
+    {
+        // Arrange: a short heartbeat interval, so that the service sees quickly that the slot is lost.
+        const string semaphore = "caller-lost-slot-semaphore";
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = semaphore,
+            MaxCount = 1,
+            AutoStart = false,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(50),
+            HeartbeatTimeout = TimeSpan.FromMinutes(5),
+            AcquisitionInterval = TimeSpan.FromMilliseconds(50)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+
+        SemaphoreAcquisition? first = await service.AcquireScopeAsync();
+        first.ShouldNotBeNull();
+
+        // The slot is removed in the store. The next heartbeat fails.
+        await provider.ReleaseAsync(semaphore, service.HolderId);
+        await WaitUntilAsync(() => !service.IsHolding, TimeSpan.FromSeconds(10));
+
+        // Act: a new caller acquires the slot, then the first caller disposes its old scope.
+        SemaphoreAcquisition? second = await service.AcquireScopeAsync();
+        second.ShouldNotBeNull();
+        await first.DisposeAsync();
+
+        // Assert
+        service.IsHolding.ShouldBeTrue();
+        (await provider.GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5))).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task TryAcquireAsync_WithAutoStartTrue_WhileServiceHoldsItsSlot_ReturnsTrueForEachCaller()
+    {
+        // Arrange: AutoStart = true means that the slot belongs to the service, not to a caller.
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = "caller-autostart-semaphore",
+            MaxCount = 1,
+            AutoStart = true,
+            HeartbeatTimeout = TimeSpan.FromMinutes(5)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        service.IsHolding.ShouldBeTrue();
+
+        // Act and assert
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+        (await service.TryAcquireAsync()).ShouldBeTrue();
+        (await service.WaitForSlotAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+        service.IsHolding.ShouldBeTrue();
+    }
+
+    private static void InterlockedMax(ref int target, int value)
+    {
+        int current;
+        while ((current = Volatile.Read(ref target)) < value)
+        {
+            if (Interlocked.CompareExchange(ref target, value, current) == current)
+                return;
+        }
     }
 
     private SemaphoreService CreateManualService(string semaphoreName) =>

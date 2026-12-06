@@ -768,6 +768,8 @@ var app = builder.Build();
 - `AutoStart = true` (default): the service acquires a slot when it starts and holds it while it runs. It acquires a slot again after the slot is released or lost. Use this when a limited number of instances may do a type of work.
 - `AutoStart = false`: the service acquires a slot only when you call `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. It keeps the slot with heartbeats until you release it. After the slot is released or lost, the service does not acquire it again by itself. Use this for "acquire, do the work, release".
 
+One service instance holds at most one slot. With `AutoStart = false` the slot belongs to one caller at a time: while one caller holds it, `TryAcquireAsync()` and `AcquireScopeAsync()` from other callers in the same process return `false` and `null`, and `WaitForSlotAsync()` waits until the slot is released. Thus callers in one process run one at a time, also when `MaxCount` is larger than 1. With `AutoStart = true` the slot belongs to the service, and these methods do not exclude concurrent callers in the same process.
+
 The examples below use `AutoStart = false`.
 
 ### Using the Semaphore Service

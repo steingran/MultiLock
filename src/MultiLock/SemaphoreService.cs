@@ -31,6 +31,15 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     // leave without waiting for stateLock.
     private int activeWaiters;
 
+    // Guards the pair (currentStatus, slotClaim), so that a waiter can claim a held slot without
+    // waiting for stateLock (a provider call can hold stateLock for a long time).
+    private readonly object claimGate = new();
+
+    // Identifies the caller that owns the slot of this instance. Used only with AutoStart = false.
+    // Not null only while currentStatus.IsHolding is true. Null while the slot is held means that
+    // a background acquisition got the slot and no caller has taken it yet.
+    private object? slotClaim;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="SemaphoreService"/> class.
     /// </summary>
@@ -159,10 +168,44 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         ThrowIfDisposed();
 
+        (bool acquired, _) = await TryAcquireForCallerAsync(cancellationToken);
+        return acquired;
+    }
+
+    /// <summary>
+    /// Acquires the slot for one caller. With AutoStart = false the result includes the claim that
+    /// identifies this caller as the owner of the slot. With AutoStart = true the slot belongs to
+    /// the service and the claim is null.
+    /// </summary>
+    private async Task<(bool Acquired, object? Claim)> TryAcquireForCallerAsync(CancellationToken cancellationToken)
+    {
         await stateLock.WaitAsync(cancellationToken);
         try
         {
-            return await TryAcquireInternalAsync(cancellationToken);
+            if (options.AutoStart)
+                return (await TryAcquireInternalAsync(null, cancellationToken), null);
+
+            var claim = new object();
+
+            lock (claimGate)
+            {
+                // Another caller in this process owns the slot.
+                if (slotClaim != null)
+                    return (false, null);
+
+                // The slot is held but no caller owns it (a background acquisition for a waiter that
+                // has left). Take it without a provider call; the heartbeat keeps it.
+                if (currentStatus.IsHolding)
+                {
+                    slotClaim = claim;
+                    return (true, claim);
+                }
+            }
+
+            // The slot is not held, so no waiter can claim it before the Holding status is
+            // published, and that status is published together with this claim.
+            bool acquired = await TryAcquireInternalAsync(claim, cancellationToken);
+            return acquired ? (true, claim) : (false, null);
         }
         finally
         {
@@ -171,7 +214,15 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     }
 
     /// <inheritdoc />
-    public async Task ReleaseAsync(CancellationToken cancellationToken = default)
+    public Task ReleaseAsync(CancellationToken cancellationToken = default) =>
+        ReleaseCoreAsync(null, cancellationToken);
+
+    /// <summary>
+    /// Releases the held slot. When <paramref name="requiredClaim"/> is not null, the slot is
+    /// released only if that claim still owns it. This prevents that an old scope releases the slot
+    /// of a later caller.
+    /// </summary>
+    private async Task ReleaseCoreAsync(object? requiredClaim, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
 
@@ -180,6 +231,17 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         {
             if (!currentStatus.IsHolding)
                 return;
+
+            if (requiredClaim != null)
+            {
+                // slotClaim changes from one claim to a different one only under stateLock, so the
+                // result of this check stays correct until the release is complete.
+                lock (claimGate)
+                {
+                    if (!ReferenceEquals(slotClaim, requiredClaim))
+                        return;
+                }
+            }
 
             await ExecuteWithRetryAsync(
                 async ct => await provider.ReleaseAsync(options.SemaphoreName, HolderId, ct),
@@ -191,9 +253,10 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             await DisposeHeartbeatTimerAsync();
 
             // With AutoStart = false the caller controls acquisition. Do not take the slot back in
-            // the background after a release, unless a WaitForSlotAsync call is waiting for it.
+            // the background after a release, unless a WaitForSlotAsync call is waiting for it. Such
+            // a waiter gets an immediate attempt, so that it does not wait for a full interval.
             if (ShouldAcquireInBackground)
-                StartAcquisitionTimer();
+                StartAcquisitionTimer(options.AutoStart ? null : TimeSpan.Zero);
         }
         finally
         {
@@ -206,16 +269,19 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         ThrowIfDisposed();
 
-        if (!await TryAcquireAsync(cancellationToken))
+        (bool acquired, object? claim) = await TryAcquireForCallerAsync(cancellationToken);
+        if (!acquired)
             return null;
 
         // Release through the service (not the provider directly) so disposing the scope also stops
         // the heartbeat timer and updates the published status, keeping lifecycle state consistent.
+        // With AutoStart = false the scope releases only its own claim: if the slot was released or
+        // lost in the meantime and another caller owns it now, disposing this scope does nothing.
         return new SemaphoreAcquisition(
             HolderId,
             DateTimeOffset.UtcNow,
             options.Metadata,
-            () => new ValueTask(ReleaseAsync()),
+            () => new ValueTask(ReleaseCoreAsync(claim, CancellationToken.None)),
             logger);
     }
 
@@ -239,7 +305,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
     private async Task WaitForSlotCoreAsync(CancellationToken cancellationToken)
     {
-        // Subscribe BEFORE checking IsHolding to close a TOCTOU window: IsHolding could
+        // Subscribe BEFORE checking for a held slot to close a TOCTOU window: IsHolding could
         // transition true between our check and the subscription registration, causing us
         // to miss the broadcast and wait indefinitely. GetStatusChangesAsyncCoreImpl
         // registers the subscriber channel synchronously (inside a lock, before any yield),
@@ -264,7 +330,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
             // subscriptionRegistered is already complete — check IsHolding with the guarantee
             // that any concurrent transition will be delivered to our subscriber channel.
-            if (currentStatus.IsHolding)
+            if (TryTakeHeldSlotForWaiter())
             {
                 // Cancel the pending MoveNextAsync so DisposeAsync can interrupt ReadAllAsync.
                 localCts.Cancel();
@@ -274,7 +340,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
             while (await pending)
             {
-                if (enumerator.Current.AcquiredSlot)
+                if (WaiterGetsSlot(enumerator.Current))
                     return;
                 pending = enumerator.MoveNextAsync();
             }
@@ -330,7 +396,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         {
             ValueTask<bool> pending = enumerator.MoveNextAsync();
 
-            if (currentStatus.IsHolding)
+            if (TryTakeHeldSlotForWaiter())
             {
                 localCts.Cancel();
                 try { await pending; } catch (OperationCanceledException) { }
@@ -341,7 +407,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             {
                 while (await pending)
                 {
-                    if (enumerator.Current.AcquiredSlot)
+                    if (WaiterGetsSlot(enumerator.Current))
                         return true;
                     pending = enumerator.MoveNextAsync();
                 }
@@ -500,18 +566,22 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     /// </summary>
     private async Task BeginWaitAsync(CancellationToken cancellationToken)
     {
-        if (currentStatus.IsHolding)
+        // With AutoStart = true the service acquires in the background in all cases.
+        if (options.AutoStart)
         {
             Interlocked.Increment(ref activeWaiters);
             return;
         }
 
+        // Register under stateLock, also when another caller holds the slot. ReleaseAsync reads the
+        // number of waiters under the same lock, so it either sees this waiter and starts the
+        // acquisition timer, or it completes first and the timer starts here.
         await stateLock.WaitAsync(cancellationToken);
         try
         {
             Interlocked.Increment(ref activeWaiters);
 
-            if (!options.AutoStart && !currentStatus.IsHolding)
+            if (!currentStatus.IsHolding)
                 StartAcquisitionTimer(TimeSpan.Zero);
         }
         finally
@@ -527,9 +597,39 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     /// </summary>
     private void EndWait() => Interlocked.Decrement(ref activeWaiters);
 
+    /// <summary>
+    /// Gives the held slot to a waiter. With AutoStart = true the slot belongs to the service, so
+    /// each waiter completes while the service holds it. With AutoStart = false only one caller owns
+    /// the slot: the waiter gets it only if the slot is held and no caller owns it.
+    /// </summary>
+    private bool TryTakeHeldSlotForWaiter()
+    {
+        if (options.AutoStart)
+            return currentStatus.IsHolding;
+
+        lock (claimGate)
+        {
+            if (!currentStatus.IsHolding || slotClaim != null)
+                return false;
+
+            slotClaim = new object();
+            return true;
+        }
+    }
+
+    private bool WaiterGetsSlot(SemaphoreChangedEventArgs change)
+    {
+        if (!change.AcquiredSlot)
+            return false;
+
+        // With AutoStart = false another caller can take the slot first. Then this waiter continues
+        // to wait: the next background acquisition publishes a new AcquiredSlot event.
+        return options.AutoStart || TryTakeHeldSlotForWaiter();
+    }
+
     private async Task StartAcquisitionProcessAsync(CancellationToken cancellationToken)
     {
-        await TryAcquireInternalAsync(cancellationToken);
+        await TryAcquireInternalAsync(null, cancellationToken);
 
         if (currentStatus.IsHolding)
             StartHeartbeatTimer();
@@ -537,7 +637,12 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             StartAcquisitionTimer();
     }
 
-    private async Task<bool> TryAcquireInternalAsync(CancellationToken cancellationToken)
+    /// <param name="claim">
+    /// The caller that owns the slot if the acquisition succeeds, or null for a background
+    /// acquisition and for AutoStart = true.
+    /// </param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
+    private async Task<bool> TryAcquireInternalAsync(object? claim, CancellationToken cancellationToken)
     {
         // The acquire + count below are not a single atomic provider call, so ExecuteWithRetryAsync
         // may re-run TryAcquireAsync after a transient failure of the count call. This is safe only
@@ -558,7 +663,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
                 if (acquired)
                 {
-                    UpdateStatus(SemaphoreStatus.Holding(currentCount, options.MaxCount));
+                    UpdateStatus(SemaphoreStatus.Holding(currentCount, options.MaxCount), claim);
 
                     await DisposeAcquisitionTimerAsync();
                     StartHeartbeatTimer();
@@ -804,7 +909,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
                     return;
                 }
 
-                await TryAcquireInternalAsync(cancellationTokenSource.Token);
+                await TryAcquireInternalAsync(null, cancellationTokenSource.Token);
             }
             finally
             {
@@ -825,10 +930,18 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         }
     }
 
-    private void UpdateStatus(SemaphoreStatus newStatus)
+    private void UpdateStatus(SemaphoreStatus newStatus, object? claim = null)
     {
-        SemaphoreStatus previousStatus = currentStatus;
-        currentStatus = newStatus;
+        SemaphoreStatus previousStatus;
+
+        // The status and the owner change together. A status that is not Holding always removes the
+        // owner, so a release, a lost heartbeat and a stop all end the claim of the caller.
+        lock (claimGate)
+        {
+            previousStatus = currentStatus;
+            currentStatus = newStatus;
+            slotClaim = newStatus.IsHolding ? claim : null;
+        }
 
         var eventArgs = new SemaphoreChangedEventArgs(previousStatus, newStatus);
 
