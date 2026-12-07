@@ -292,6 +292,33 @@ finally
 
 `TryAcquireAsync()` with `ReleaseAsync()` in a `finally` block works the same way as `AcquireScopeAsync()`. `WaitForSlotAsync()` tries again every `AcquisitionInterval` (default 5 seconds).
 
+### Protect Writes with the Fencing Token
+
+Each time the lock is acquired, it gets a fencing token: a number that is larger than the token of each earlier holder of the same lock. Read the token after you acquired the lock and send it with each write. The resource stores the highest token it has seen and refuses a lower one:
+
+```csharp
+await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+
+if (scope is null)
+    return; // Another instance holds the lock and does the work
+
+long token = scope.FencingToken
+    ?? throw new InvalidOperationException("This provider gives no fencing token.");
+
+// The database does the check and the write in one statement. If a newer holder
+// has written, its token is higher and this UPDATE changes no row.
+int rows = await connection.ExecuteAsync(
+    @"UPDATE reports
+      SET content = @content, last_token = @token
+      WHERE id = @id AND last_token <= @token",
+    new { id, content, token });
+
+if (rows == 0)
+    throw new InvalidOperationException("The lock was lost: a newer holder has written.");
+```
+
+After `WaitForSlotAsync()` or `TryAcquireAsync()`, read the token from `_lock.FencingToken`. Read it one time, immediately after you acquired the lock, and keep the value. [Fencing Tokens](#fencing-tokens) explains the check, the token source of each provider and the cases in which the token is `null`.
+
 ### Results
 
 | Result | Meaning |
@@ -307,7 +334,10 @@ While this instance holds the lock, the service sends a heartbeat every `Heartbe
 
 - **One lock per application.** An application can register one semaphore, so it has one lock name. Named locks are not available yet ([#199](https://github.com/steingran/MultiLock/issues/199)). If you need more than one lock, use [named leader elections](#multiple-elections).
 - **The lock belongs to the application instance, not to the caller.** The lock keeps other instances out. It does not keep out other callers in the same instance: a second `AcquireScopeAsync()` or `TryAcquireAsync()` call in the same instance also succeeds while the first caller holds the lock, and the first release frees the lock for all of them ([#197](https://github.com/steingran/MultiLock/issues/197)). Use the lock from one place in each instance, for example a background job. If many callers in one instance need it, put a `SemaphoreSlim(1, 1)` around the calls.
-- **No fencing tokens.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. MultiLock gives no token that a database or other resource can use to refuse writes from the old holder ([#200](https://github.com/steingran/MultiLock/issues/200)). Do not use the lock as the only protection for data that must never be written by two instances at the same time. `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost.
+- **The lock can be lost while your code works.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. The lock alone cannot prevent this. The fencing token is the protection: send `FencingToken` with each write, and let the resource refuse a token that is lower than the highest token it has seen. See [Protect Writes with the Fencing Token](#protect-writes-with-the-fencing-token). `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost, but that can be later than the first write of the new holder. These limits stay:
+  - The resource must do the check. If it cannot compare and store a number in the same operation as the write, the token does not protect it. Then do not use the lock as the only protection for data that two instances must never write at the same time.
+  - The token can be `null`: with your own provider that does not implement `IFencingTokenSemaphoreProvider`, with a SQL Server or PostgreSQL table to which the provider could not add the token column, and for a lock that an earlier version of MultiLock acquired. The In-Memory provider gives tokens in one process only. See the table and the notes in [Fencing Tokens](#fencing-tokens).
+  - Leader election has no fencing tokens yet ([#200](https://github.com/steingran/MultiLock/issues/200)). If you use a [named election](#multiple-elections) as a lock, the old leader can still write after it lost the leadership.
 
 ### When to Use Leader Election Instead
 
