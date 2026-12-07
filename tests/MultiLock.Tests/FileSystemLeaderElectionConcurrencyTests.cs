@@ -188,6 +188,116 @@ public class FileSystemLeaderElectionConcurrencyTests : IDisposable
     }
 
     [Fact]
+    public async Task TryAcquireLeadershipAsync_WhenParticipantsRaceToReplaceAnExpiredLeader_ShouldLetOnlyOneWin()
+    {
+        // Arrange
+        using FileSystemLeaderElectionProvider p0 = CreateProvider();
+        using FileSystemLeaderElectionProvider p1 = CreateProvider();
+        using FileSystemLeaderElectionProvider p2 = CreateProvider();
+        FileSystemLeaderElectionProvider[] participants = [p0, p1, p2];
+
+        for (int round = 0; round < TakeoverRounds; round++)
+        {
+            WriteExpiredLeaderFile("old-leader");
+
+            // Act
+            bool[] acquired = await RaceAsync(participants.Length, i =>
+                participants[i].TryAcquireLeadershipAsync(ElectionGroup, $"participant-{i}", NoMeta, LongTimeout));
+
+            // Assert
+            acquired.Count(a => a).ShouldBe(1, $"exactly one participant should take over in round {round}");
+        }
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeatAsync_WhileAnotherParticipantTakesOver_ShouldNotLetBothLead()
+    {
+        // Arrange - the heartbeat of the leader is late, so another participant takes over at the
+        // same time as the heartbeat. One of the two may win, but not both: the heartbeat must not
+        // write the ID of the old leader over the ID of the new leader.
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        using FileSystemLeaderElectionProvider challenger = CreateProvider();
+
+        for (int round = 0; round < TakeoverRounds; round++)
+        {
+            WriteExpiredLeaderFile("leader");
+
+            // Act
+            bool[] succeeded = await RaceAsync(2, i => i == 0
+                ? leader.UpdateHeartbeatAsync(ElectionGroup, "leader", NoMeta)
+                : challenger.TryAcquireLeadershipAsync(ElectionGroup, "challenger", NoMeta, LongTimeout));
+
+            // Assert
+            succeeded.Count(s => s).ShouldBe(1, $"exactly one of the two should lead after round {round}");
+            string expectedLeader = succeeded[0] ? "leader" : "challenger";
+            (await leader.GetCurrentLeaderAsync(ElectionGroup))?.LeaderId.ShouldBe(expectedLeader, $"round {round}");
+        }
+    }
+
+    [Fact]
+    public async Task ReleaseLeadershipAsync_WhileAnotherParticipantTakesOver_ShouldNotDeleteTheFileOfTheNewLeader()
+    {
+        // Arrange
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        using FileSystemLeaderElectionProvider challenger = CreateProvider();
+
+        for (int round = 0; round < TakeoverRounds; round++)
+        {
+            WriteExpiredLeaderFile("leader");
+
+            // Act - the old leader releases at the same time as the challenger takes over
+            bool[] results = await RaceAsync(2, async i =>
+            {
+                if (i == 1)
+                    return await challenger.TryAcquireLeadershipAsync(ElectionGroup, "challenger", NoMeta, LongTimeout);
+
+                await leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
+                return false;
+            });
+
+            // Assert - the challenger takes over in each order, and its file must stay
+            results[1].ShouldBeTrue($"the challenger should take over in round {round}");
+            (await challenger.IsLeaderAsync(ElectionGroup, "challenger"))
+                .ShouldBeTrue($"the file of the new leader should still be there after round {round}");
+        }
+    }
+
+    private const int TakeoverRounds = 100;
+
+    private void WriteExpiredLeaderFile(string leaderId)
+    {
+        Directory.CreateDirectory(directoryPath);
+        DateTimeOffset longAgo = DateTimeOffset.UtcNow.AddHours(-1);
+        File.WriteAllText(leaderFilePath, JsonSerializer.Serialize(new LeaderFileContent
+        {
+            LeaderId = leaderId,
+            LeadershipAcquiredAt = longAgo,
+            LastHeartbeat = longAgo
+        }));
+    }
+
+    /// <summary>
+    /// Starts <paramref name="count"/> attempts on their own threads and lets them go at the same
+    /// moment, so that they reach the leader file together.
+    /// </summary>
+    private static async Task<bool[]> RaceAsync(int count, Func<int, Task<bool>> attempt)
+    {
+        using var barrier = new Barrier(count);
+        Task<bool>[] attempts = Enumerable.Range(0, count)
+            .Select(i => Task.Factory.StartNew(
+                () =>
+                {
+                    barrier.SignalAndWait();
+                    return attempt(i);
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap())
+            .ToArray();
+        return await Task.WhenAll(attempts);
+    }
+
+    [Fact]
     public async Task GetCurrentLeaderAsync_WhileLeadershipIsAcquiredAndReleased_ShouldNeverThrow()
     {
         // Arrange - the leader file appears and disappears all the time
