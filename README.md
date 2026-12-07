@@ -303,9 +303,41 @@ finally
 
 While this instance holds the lock, the service sends a heartbeat every `HeartbeatInterval` (default 10 seconds). If the instance stops without a release, the lock becomes free after `HeartbeatTimeout` (default 30 seconds).
 
+### More Than One Lock
+
+To use more than one lock in an application, register each lock with a unique name. Use the `AddKeyed...Semaphore` method of the provider. The name is also the `SemaphoreName` of the lock:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlSemaphore("nightly-report", connectionString, options =>
+{
+    options.MaxCount = 1;      // One holder (the default)
+    options.AutoStart = false; // Acquire only when your code asks for the lock
+});
+builder.Services.AddKeyedPostgreSqlSemaphore("data-migration", connectionString, options =>
+{
+    options.MaxCount = 1;
+    options.AutoStart = false;
+});
+```
+
+Inject each lock with `[FromKeyedServices(name)]`, then use it as shown in step 2:
+
+```csharp
+public class NightlyReportJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public NightlyReportJob([FromKeyedServices("nightly-report")] ISemaphoreService semaphore)
+    {
+        _lock = semaphore;
+    }
+}
+```
+
+The locks are independent: to acquire or release one lock does not change the others. See [Multiple Semaphores](#multiple-semaphores) for the details.
+
 ### Limits
 
-- **One lock per application.** An application can register one semaphore, so it has one lock name. Named locks are not available yet ([#199](https://github.com/steingran/MultiLock/issues/199)). If you need more than one lock, use [named leader elections](#multiple-elections).
 - **The lock belongs to the application instance, not to the caller.** The lock keeps other instances out. It does not keep out other callers in the same instance: a second `AcquireScopeAsync()` or `TryAcquireAsync()` call in the same instance also succeeds while the first caller holds the lock, and the first release frees the lock for all of them ([#197](https://github.com/steingran/MultiLock/issues/197)). Use the lock from one place in each instance, for example a background job. If many callers in one instance need it, put a `SemaphoreSlim(1, 1)` around the calls.
 - **No fencing tokens.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. MultiLock gives no token that a database or other resource can use to refuse writes from the old holder ([#200](https://github.com/steingran/MultiLock/issues/200)). Do not use the lock as the only protection for data that must never be written by two instances at the same time. `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost.
 
@@ -313,7 +345,6 @@ While this instance holds the lock, the service sends a heartbeat every `Heartbe
 
 Leader election can do the same "acquire, do the work, release" pattern with `TryAcquireLeadershipAsync()` and `StepDownAsync()`. See [Releasing Leadership and Stepping Down](#releasing-leadership-and-stepping-down). Use it when:
 
-- you need more than one lock in an application: each [named election](#multiple-elections) is a separate lock,
 - you want a result that separates "another instance holds the lock" from "the backend cannot be reached" without an exception: see `TryAcquireLeadershipWithResultAsync()` in [Acquiring Leadership on Demand](#acquiring-leadership-on-demand),
 - one instance must do the work for a long time, and another instance must take over when it fails.
 
