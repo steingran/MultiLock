@@ -153,6 +153,109 @@ public class FileSystemLeaderElectionProviderTests : IDisposable
         (await follower.IsLeaderAsync(ElectionGroup, "follower")).ShouldBeTrue();
     }
 
+    [Fact]
+    public async Task UpdateHeartbeatAsync_WhenMoveFailsTwice_ShouldRetryAndWriteTheFile()
+    {
+        // Arrange - the first two moves fail as if another program had the leader file open
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        DateTimeOffset before = (await leader.GetCurrentLeaderAsync(ElectionGroup))!.LastHeartbeat;
+
+        int attempts = 0;
+        leader.MoveFile = (source, destination) =>
+        {
+            if (++attempts <= 2)
+                throw new UnauthorizedAccessException("Access to the path is denied.");
+            File.Move(source, destination, overwrite: true);
+        };
+
+        // Act
+        bool updated = await leader.UpdateHeartbeatAsync(ElectionGroup, "leader", NoMeta);
+
+        // Assert
+        updated.ShouldBeTrue();
+        attempts.ShouldBe(3);
+        (await leader.GetCurrentLeaderAsync(ElectionGroup))!.LastHeartbeat.ShouldBeGreaterThanOrEqualTo(before);
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeatAsync_WhenMoveKeepsFailing_ShouldThrowAndKeepTheOldFile()
+    {
+        // Arrange
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        leader.MoveFile = (_, _) => throw new IOException("The file is in use.");
+
+        // Act & Assert - the leader file is still a complete document that names the leader
+        await Should.ThrowAsync<LeaderElectionProviderException>(() => leader.UpdateHeartbeatAsync(ElectionGroup, "leader", NoMeta));
+        (await leader.IsLeaderAsync(ElectionGroup, "leader")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadershipAsync_WhenMoveKeepsFailing_ShouldReturnFalseAndNotBecomeLeader()
+    {
+        // Arrange
+        using FileSystemLeaderElectionProvider participant = CreateProvider();
+        participant.MoveFile = (_, _) => throw new IOException("The file is in use.");
+
+        // Act
+        bool acquired = await participant.TryAcquireLeadershipAsync(ElectionGroup, "participant", NoMeta, TimeSpan.FromMinutes(5));
+
+        // Assert
+        acquired.ShouldBeFalse();
+        (await participant.GetCurrentLeaderAsync(ElectionGroup)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task GetCurrentLeaderAsync_WhenOpenIsDeniedTwice_ShouldRetryAndReadTheFile()
+    {
+        // Arrange - the first two opens fail as on Windows while a deleted file is still open elsewhere
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        Func<string, FileStream> open = leader.OpenLeaderFile;
+        int attempts = 0;
+        leader.OpenLeaderFile = path =>
+        {
+            if (++attempts <= 2)
+                throw new UnauthorizedAccessException("Access to the path is denied.");
+            return open(path);
+        };
+
+        // Act
+        LeaderInfo? current = await leader.GetCurrentLeaderAsync(ElectionGroup);
+
+        // Assert
+        current?.LeaderId.ShouldBe("leader");
+        attempts.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task Operations_WhenAnotherParticipantHoldsTheOperationLock_ShouldNotChangeTheLeaderFile()
+    {
+        // Arrange - another participant is in the middle of an operation and does not finish
+        using FileSystemLeaderElectionProvider leader = CreateProvider();
+        using FileSystemLeaderElectionProvider other = CreateProvider();
+        (await leader.TryAcquireLeadershipAsync(ElectionGroup, "leader", NoMeta, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        leader.OperationLockTimeout = TimeSpan.FromMilliseconds(100);
+        other.OperationLockTimeout = TimeSpan.FromMilliseconds(100);
+        string before = await File.ReadAllTextAsync(leaderFilePath);
+
+        await using (new FileStream($"{leaderFilePath}.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            // Act & Assert - the expired leadership looks free to the other participant, but it cannot write
+            (await other.TryAcquireLeadershipAsync(ElectionGroup, "other", NoMeta, TimeSpan.FromTicks(1))).ShouldBeFalse();
+            await Should.ThrowAsync<LeaderElectionProviderException>(() => leader.UpdateHeartbeatAsync(ElectionGroup, "leader", NoMeta));
+            await Should.ThrowAsync<LeaderElectionProviderException>(() => leader.ReleaseLeadershipAsync(ElectionGroup, "leader"));
+            (await File.ReadAllTextAsync(leaderFilePath)).ShouldBe(before);
+        }
+
+        // The lock is free again, so the operations work
+        (await leader.UpdateHeartbeatAsync(ElectionGroup, "leader", NoMeta)).ShouldBeTrue();
+        await leader.ReleaseLeadershipAsync(ElectionGroup, "leader");
+        File.Exists(leaderFilePath).ShouldBeFalse();
+    }
+
     private static Task ReadContinuouslyAsync(FileSystemLeaderElectionProvider provider, string participantId, CancellationToken cancellationToken) =>
         Task.Run(async () =>
         {

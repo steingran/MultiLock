@@ -34,9 +34,6 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     private const int MoveAttempts = 10;
     private static readonly TimeSpan MoveRetryDelay = TimeSpan.FromMilliseconds(25);
 
-    // The operation lock is held only for one read and one write, so the wait is short. The
-    // timeout stops a wait without end if a process holds the lock and does not continue.
-    private static readonly TimeSpan OperationLockTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan OperationLockRetryDelay = TimeSpan.FromMilliseconds(5);
 
     // How long to keep trying to open a leader file that Windows is deleting: 20 attempts, 5 ms apart.
@@ -59,6 +56,25 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     /// when another process has the file open.
     /// </summary>
     internal Action<string> DeleteFile { get; set; } = File.Delete;
+
+    /// <summary>
+    /// Moves the temporary file over the leader file. Tests replace it to make the move fail,
+    /// which on Linux does not happen when another process has the leader file open.
+    /// </summary>
+    internal Action<string, string> MoveFile { get; set; } = ReplaceFile;
+
+    /// <summary>
+    /// Opens the leader file for reading. Tests replace it to make the open fail as it does on
+    /// Windows while a deleted file is still open in another process.
+    /// </summary>
+    internal Func<string, FileStream> OpenLeaderFile { get; set; } = OpenLeaderFileForRead;
+
+    /// <summary>
+    /// How long an operation waits for the operation lock. The lock is held only for one read and
+    /// one write, so the wait is short. The timeout stops a wait without end if a process holds
+    /// the lock and does not continue. Tests make it shorter.
+    /// </summary>
+    internal TimeSpan OperationLockTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FileSystemLeaderElectionProvider"/> class.
@@ -446,7 +462,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     /// process has open lets two processes hold "the" lock on two different files.
     /// </remarks>
     /// <exception cref="TimeoutException">The lock was not free within <see cref="OperationLockTimeout"/>.</exception>
-    private static async Task<FileStream> AcquireOperationLockAsync(string leaderFilePath, CancellationToken cancellationToken)
+    private async Task<FileStream> AcquireOperationLockAsync(string leaderFilePath, CancellationToken cancellationToken)
     {
         string lockFilePath = leaderFilePath + LockFileSuffix;
         long deadline = Environment.TickCount64 + (long)OperationLockTimeout.TotalMilliseconds;
@@ -482,7 +498,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     /// Writes the leader file so that a reader sees the full old content or the full new content,
     /// and never a part of a document. The caller must hold the operation lock.
     /// </summary>
-    private static async Task WriteLeaderFileAsync(string filePath, LeaderFileContent content, CancellationToken cancellationToken)
+    private async Task WriteLeaderFileAsync(string filePath, LeaderFileContent content, CancellationToken cancellationToken)
     {
         string json = JsonSerializer.Serialize(content, SerializerOptions);
 
@@ -497,12 +513,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
         {
             try
             {
-                // On Windows, File.Move cannot replace a file that another participant has open
-                // for reading, and participants read the leader file all the time.
-                if (OperatingSystem.IsWindows() && WindowsFileReplace.TryReplace(tempFilePath, filePath))
-                    return;
-
-                File.Move(tempFilePath, filePath, overwrite: true);
+                MoveFile(tempFilePath, filePath);
                 return;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < MoveAttempts)
@@ -536,20 +547,13 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     /// replace it and delete it while it is being read.
     /// </summary>
     /// <returns>The content, or <c>null</c> if there is no leader file.</returns>
-    private static async Task<LeaderFileContent?> ReadLeaderFileAsync(string filePath, CancellationToken cancellationToken)
+    private async Task<LeaderFileContent?> ReadLeaderFileAsync(string filePath, CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                // FileShare.Delete lets the leader replace the file (heartbeat) and delete it (release)
-                // while another participant reads it. Without it, on Windows these operations fail
-                // whenever another participant is reading the file.
-                await using var fileStream = new FileStream(
-                    filePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
+                await using FileStream fileStream = OpenLeaderFile(filePath);
                 using var reader = new StreamReader(fileStream);
                 string content = await reader.ReadToEndAsync(cancellationToken);
                 return JsonSerializer.Deserialize<LeaderFileContent>(content);
@@ -559,7 +563,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
                 // No leader, or the leader released between two calls.
                 return null;
             }
-            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows() && attempt < ReadAttempts)
+            catch (UnauthorizedAccessException) when (attempt < ReadAttempts)
             {
                 // On Windows, a file that was deleted while another handle had it open stays in
                 // the directory until that handle closes, and cannot be opened during that time.
@@ -567,5 +571,21 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
                 await Task.Delay(ReadRetryDelay, cancellationToken);
             }
         }
+    }
+
+    private static FileStream OpenLeaderFileForRead(string filePath) =>
+        // FileShare.Delete lets the leader replace the file (heartbeat) and delete it (release)
+        // while another participant reads it. Without it, on Windows these operations fail
+        // whenever another participant is reading the file.
+        new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
+    private static void ReplaceFile(string tempFilePath, string filePath)
+    {
+        // On Windows, File.Move cannot replace a file that another participant has open for
+        // reading, and participants read the leader file all the time.
+        if (OperatingSystem.IsWindows() && WindowsFileReplace.TryReplace(tempFilePath, filePath))
+            return;
+
+        File.Move(tempFilePath, filePath, overwrite: true);
     }
 }

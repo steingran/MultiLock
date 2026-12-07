@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Win32.SafeHandles;
@@ -16,6 +17,7 @@ namespace MultiLock.FileSystem;
 /// content, and all later opens get the new file.
 /// </remarks>
 [SupportedOSPlatform("windows")]
+[ExcludeFromCodeCoverage(Justification = "Runs only on Windows. The coverage report comes from Linux.")]
 internal static class WindowsFileReplace
 {
     private const uint DeleteAccess = 0x00010000;
