@@ -73,6 +73,23 @@ The MultiLock project publishes **8 provider packages**, each containing the cor
 
 ---
 
+### 3. Dependency Submission (`dependency-submission.yml`)
+
+**Triggers:**
+- Push to `main` branch
+- Manual workflow dispatch
+
+**Purpose:**
+- Keeps GitHub's dependency graph, and so the Dependabot alerts, correct. GitHub cannot read package versions from `Directory.Packages.props`, so without this workflow it shows old versions and raises alerts for packages the project no longer uses.
+
+**Steps:**
+1. Checkout code
+2. Setup .NET 10.0 and 11.0 SDKs
+3. Restore dependencies
+4. Send the resolved NuGet packages, transitive ones included, to the dependency graph
+
+---
+
 ## Setup Instructions
 
 ### NuGet Trusted Publishing

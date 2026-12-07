@@ -1,0 +1,42 @@
+name: Dependency Submission
+
+# GitHub cannot read package versions from Directory.Packages.props (central
+# package management), so its dependency graph and Dependabot alerts fall out
+# of date. This workflow restores the solution and sends the resolved NuGet
+# packages, transitive ones included, to the dependency graph.
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # required by the dependency submission API
+
+concurrency:
+  group: dependency-submission
+  cancel-in-progress: true
+
+jobs:
+  submit-dependencies:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Setup .NET SDK
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: |
+          10.0.x
+          11.0.x
+
+    - name: Restore dependencies
+      run: dotnet restore
+
+    - name: Submit resolved NuGet dependencies
+      uses: advanced-security/component-detection-dependency-submission-action@v0.2.1
+      with:
+        detectorsCategories: NuGet
+        fail-on-empty: true
