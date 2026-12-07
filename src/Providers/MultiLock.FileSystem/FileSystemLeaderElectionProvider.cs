@@ -9,11 +9,44 @@ namespace MultiLock.FileSystem;
 /// File System implementation of the leader election provider.
 /// Uses file locking to coordinate leadership across processes on the same machine.
 /// </summary>
+/// <remarks>
+/// <para>
+/// Each election group has three files in the directory: the leader file, a lock file
+/// (<c>.lock</c> added to the leader file name) and, for a short time during a write, a temporary
+/// file (<c>.tmp</c> added to the leader file name).
+/// </para>
+/// <para>
+/// Every operation that changes the leader file (acquire, heartbeat, release) holds an exclusive
+/// handle on the lock file while it reads the leader file, decides, and writes. This makes the
+/// sequence exclusive between processes and between provider instances in one process. The
+/// exclusive handle depends on the file locking of the operating system: do not set
+/// <c>DOTNET_SYSTEM_IO_DISABLEFILELOCKING</c>, and do not use a file system that ignores file
+/// locks (some network file systems).
+/// </para>
+/// </remarks>
 public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 {
     // How long to keep trying to delete a locked leader file on release: 10 attempts, 25 ms apart.
     private const int DeleteAttempts = 10;
     private static readonly TimeSpan DeleteRetryDelay = TimeSpan.FromMilliseconds(25);
+
+    // How long to keep trying to move the temporary file over the leader file: 10 attempts, 25 ms apart.
+    private const int MoveAttempts = 10;
+    private static readonly TimeSpan MoveRetryDelay = TimeSpan.FromMilliseconds(25);
+
+    // The operation lock is held only for one read and one write, so the wait is short. The
+    // timeout stops a wait without end if a process holds the lock and does not continue.
+    private static readonly TimeSpan OperationLockTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan OperationLockRetryDelay = TimeSpan.FromMilliseconds(5);
+
+    // How long to keep trying to open a leader file that Windows is deleting: 20 attempts, 5 ms apart.
+    private const int ReadAttempts = 20;
+    private static readonly TimeSpan ReadRetryDelay = TimeSpan.FromMilliseconds(5);
+
+    private const string LockFileSuffix = ".lock";
+    private const string TempFileSuffix = ".tmp";
+
+    private static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = true };
 
     private readonly FileSystemLeaderElectionOptions options;
     private readonly ILogger<FileSystemLeaderElectionProvider> logger;
@@ -62,40 +95,30 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            DateTimeOffset expiryTime = now.Subtract(lockTimeout);
-
-            // Check if there's an existing leader file
-            if (File.Exists(filePath))
+            // First look without the operation lock. Participants that are not the leader do this
+            // on every election tick, and most of the time another leader is alive. They must not
+            // slow down the leader, which needs the operation lock to send its heartbeat.
+            LeaderFileContent? existingLeader = await ReadLeaderFileForAcquireAsync(filePath, electionGroup, cancellationToken);
+            if (IsHeldByAnother(existingLeader, participantId, DateTimeOffset.UtcNow.Subtract(lockTimeout)))
             {
-                try
-                {
-                    string existingContent = await ReadLeaderFileAsync(filePath, cancellationToken);
-                    LeaderFileContent? existingLeader = JsonSerializer.Deserialize<LeaderFileContent>(existingContent);
-
-                    if (existingLeader != null &&
-                        existingLeader.LastHeartbeat >= expiryTime &&
-                        existingLeader.LeaderId != participantId)
-                    {
-                        logger.LogDebug("Leadership acquisition failed for participant {ParticipantId} in group {ElectionGroup}. Current leader: {CurrentLeader}",
-                            participantId, electionGroup, existingLeader.LeaderId);
-                        return false;
-                    }
-                }
-                catch (IOException ex)
-                {
-                    logger.LogDebug(ex, "Could not read leader file for group {ElectionGroup} - file may be locked by current leader", electionGroup);
-                    // File is locked by another process (current leader), so we cannot acquire leadership
-                    return false;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "Error reading existing leader file for group {ElectionGroup}", electionGroup);
-                    // Continue with acquisition attempt for other errors
-                }
+                logger.LogDebug("Leadership acquisition failed for participant {ParticipantId} in group {ElectionGroup}. Current leader: {CurrentLeader}",
+                    participantId, electionGroup, existingLeader!.LeaderId);
+                return false;
             }
 
-            // Try to acquire leadership by creating/updating the file
+            // The leadership looks free. Take the operation lock, and then read again: the
+            // decision and the write must be one step that no other participant can come between.
+            await using FileStream operationLock = await AcquireOperationLockAsync(filePath, cancellationToken);
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            existingLeader = await ReadLeaderFileForAcquireAsync(filePath, electionGroup, cancellationToken);
+            if (IsHeldByAnother(existingLeader, participantId, now.Subtract(lockTimeout)))
+            {
+                logger.LogDebug("Leadership acquisition failed for participant {ParticipantId} in group {ElectionGroup}. Current leader: {CurrentLeader}",
+                    participantId, electionGroup, existingLeader!.LeaderId);
+                return false;
+            }
+
             var leaderContent = new LeaderFileContent
             {
                 LeaderId = participantId,
@@ -104,29 +127,26 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
                 Metadata = new Dictionary<string, string>(metadata)
             };
 
-            string json = JsonSerializer.Serialize(leaderContent, new JsonSerializerOptions { WriteIndented = true });
+            await WriteLeaderFileAsync(filePath, leaderContent, cancellationToken);
 
-            try
-            {
-                // Use FileShare.Read to allow other processes to read while we hold the lock
-                // This prevents read errors while still maintaining exclusive write access
-                await using var fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
-                await using var writer = new StreamWriter(fileStream);
-                await writer.WriteAsync(json);
-                await writer.FlushAsync(cancellationToken);
+            logger.LogInformation("Successfully acquired leadership for participant {ParticipantId} in group {ElectionGroup}",
+                participantId, electionGroup);
 
-                logger.LogInformation("Successfully acquired leadership for participant {ParticipantId} in group {ElectionGroup}",
-                    participantId, electionGroup);
-
-                return true;
-            }
-            catch (IOException ex)
-            {
-                // File is locked by another process (current leader), so we cannot acquire leadership
-                logger.LogDebug(ex, "Could not acquire leadership for participant {ParticipantId} in group {ElectionGroup} - file is locked by current leader",
-                    participantId, electionGroup);
-                return false;
-            }
+            return true;
+        }
+        catch (IOException ex)
+        {
+            // The leader file or the temporary file could not be read or written at this moment.
+            // The participant did not become leader, and tries again on the next election tick.
+            logger.LogDebug(ex, "Could not acquire leadership for participant {ParticipantId} in group {ElectionGroup} - a file is in use",
+                participantId, electionGroup);
+            return false;
+        }
+        catch (TimeoutException ex)
+        {
+            logger.LogWarning(ex, "Could not acquire leadership for participant {ParticipantId} in group {ElectionGroup} - the operation lock was not free in time",
+                participantId, electionGroup);
+            return false;
         }
         catch (Exception ex)
         {
@@ -151,32 +171,39 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            if (File.Exists(filePath))
-            {
-                // Verify we are the current leader before deleting
-                string content = await ReadLeaderFileAsync(filePath, cancellationToken);
-                LeaderFileContent? leader = JsonSerializer.Deserialize<LeaderFileContent>(content);
+            // No leader file means that there is nothing to release. This check also makes sure
+            // that the directory exists before the lock file is opened in it.
+            if (!File.Exists(filePath))
+                return;
 
-                if (leader?.LeaderId == participantId)
+            // The check and the delete must be one step. Without the operation lock, another
+            // participant can take the leadership between them, and this participant then
+            // deletes the file of the new leader.
+            await using FileStream operationLock = await AcquireOperationLockAsync(filePath, cancellationToken);
+
+            LeaderFileContent? leader = await ReadLeaderFileAsync(filePath, cancellationToken);
+            if (leader == null)
+                return;
+
+            if (leader.LeaderId == participantId)
+            {
+                if (await TryDeleteLeaderFileAsync(filePath, cancellationToken))
                 {
-                    if (await TryDeleteLeaderFileAsync(filePath, cancellationToken))
-                    {
-                        logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
-                            participantId, electionGroup);
-                    }
-                    else
-                    {
-                        // The file stays, so other participants can take over only when the lock times out.
-                        logger.LogWarning("Could not delete leader file for participant {ParticipantId} in group {ElectionGroup} - file is locked. " +
-                            "Other participants can take over when the lock times out",
-                            participantId, electionGroup);
-                    }
+                    logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
+                        participantId, electionGroup);
                 }
                 else
                 {
-                    logger.LogWarning("Cannot release leadership for participant {ParticipantId} in group {ElectionGroup} - not the current leader",
+                    // The file stays, so other participants can take over only when the lock times out.
+                    logger.LogWarning("Could not delete leader file for participant {ParticipantId} in group {ElectionGroup} - file is locked. " +
+                        "Other participants can take over when the lock times out",
                         participantId, electionGroup);
                 }
+            }
+            else
+            {
+                logger.LogWarning("Cannot release leadership for participant {ParticipantId} in group {ElectionGroup} - not the current leader",
+                    participantId, electionGroup);
             }
         }
         catch (IOException ex)
@@ -214,8 +241,12 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
             if (!File.Exists(filePath))
                 return false;
 
-            string content = await ReadLeaderFileAsync(filePath, cancellationToken);
-            LeaderFileContent? leader = JsonSerializer.Deserialize<LeaderFileContent>(content);
+            // The check and the write must be one step. Without the operation lock, a participant
+            // that lost the leadership after its check writes its heartbeat over the file of the
+            // new leader, and there are two leaders.
+            await using FileStream operationLock = await AcquireOperationLockAsync(filePath, cancellationToken);
+
+            LeaderFileContent? leader = await ReadLeaderFileAsync(filePath, cancellationToken);
 
             if (leader?.LeaderId != participantId)
                 return false;
@@ -224,13 +255,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
             leader.LastHeartbeat = DateTimeOffset.UtcNow;
             leader.Metadata = new Dictionary<string, string>(metadata);
 
-            string json = JsonSerializer.Serialize(leader, new JsonSerializerOptions { WriteIndented = true });
-
-            // Use FileShare.Read to allow other processes to read while we hold the lock
-            await using var fileStream = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.Read);
-            await using var writer = new StreamWriter(fileStream);
-            await writer.WriteAsync(json);
-            await writer.FlushAsync(cancellationToken);
+            await WriteLeaderFileAsync(filePath, leader, cancellationToken);
 
             logger.LogDebug("Updated heartbeat for leader {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -258,11 +283,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            if (!File.Exists(filePath))
-                return null;
-
-            string content = await ReadLeaderFileAsync(filePath, cancellationToken);
-            LeaderFileContent? leader = JsonSerializer.Deserialize<LeaderFileContent>(content);
+            LeaderFileContent? leader = await ReadLeaderFileAsync(filePath, cancellationToken);
 
             if (leader == null)
                 return null;
@@ -295,11 +316,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            if (!File.Exists(filePath))
-                return false;
-
-            string content = await ReadLeaderFileAsync(filePath, cancellationToken);
-            LeaderFileContent? leader = JsonSerializer.Deserialize<LeaderFileContent>(content);
+            LeaderFileContent? leader = await ReadLeaderFileAsync(filePath, cancellationToken);
 
             return leader?.LeaderId == participantId;
         }
@@ -409,22 +426,146 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     }
 
     /// <summary>
-    /// Reads the leader file content. The file is opened so that other processes can still write it
-    /// and delete it while it is being read.
+    /// Tells if a participant other than <paramref name="participantId"/> holds a leadership that
+    /// has not expired.
     /// </summary>
-    private static async Task<string> ReadLeaderFileAsync(string filePath, CancellationToken cancellationToken)
+    private static bool IsHeldByAnother(LeaderFileContent? leader, string participantId, DateTimeOffset expiryTime) =>
+        leader != null &&
+        leader.LastHeartbeat >= expiryTime &&
+        leader.LeaderId != participantId;
+
+    /// <summary>
+    /// Takes the operation lock of an election group: an exclusive handle on a lock file next to
+    /// the leader file. Only one participant at a time, in this process or in another, can hold
+    /// it. Dispose the returned stream to release the lock.
+    /// </summary>
+    /// <remarks>
+    /// The lock is the open handle, not the file. The operating system closes the handle when a
+    /// process stops, so a process that crashes cannot leave the lock taken. The lock file itself
+    /// stays in the directory and is never deleted: on Linux, to delete a lock file that another
+    /// process has open lets two processes hold "the" lock on two different files.
+    /// </remarks>
+    /// <exception cref="TimeoutException">The lock was not free within <see cref="OperationLockTimeout"/>.</exception>
+    private static async Task<FileStream> AcquireOperationLockAsync(string leaderFilePath, CancellationToken cancellationToken)
     {
-        // FileShare.ReadWrite allows reading even when another process has the file open for writing.
-        // This is necessary on Linux where file locking is more strict.
-        // FileShare.Delete lets the leader delete the file while another participant reads it. Without
-        // it, on Windows the release fails whenever another participant is reading the file, and the
-        // others must wait for the lock to time out.
-        await using var fileStream = new FileStream(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(fileStream);
-        return await reader.ReadToEndAsync(cancellationToken);
+        string lockFilePath = leaderFilePath + LockFileSuffix;
+        long deadline = Environment.TickCount64 + (long)OperationLockTimeout.TotalMilliseconds;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                // FileShare.None is exclusive on Windows (share mode) and on Linux (.NET takes an
+                // exclusive advisory lock with flock, and all participants use this same call).
+                return new FileStream(lockFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1);
+            }
+            catch (IOException ex) when (ex is DirectoryNotFoundException or FileNotFoundException or PathTooLongException)
+            {
+                // Not a sign that another participant holds the lock. To wait does not help.
+                throw;
+            }
+            catch (IOException ex) when (Environment.TickCount64 >= deadline)
+            {
+                throw new TimeoutException($"Could not take the operation lock '{lockFilePath}' within {OperationLockTimeout.TotalSeconds:0} seconds.", ex);
+            }
+            catch (IOException)
+            {
+                // Another participant holds the lock. It holds it only for one read and one write.
+                await Task.Delay(OperationLockRetryDelay, cancellationToken);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes the leader file so that a reader sees the full old content or the full new content,
+    /// and never a part of a document. The caller must hold the operation lock.
+    /// </summary>
+    private static async Task WriteLeaderFileAsync(string filePath, LeaderFileContent content, CancellationToken cancellationToken)
+    {
+        string json = JsonSerializer.Serialize(content, SerializerOptions);
+
+        // Write a temporary file in the same directory and then move it over the leader file. The
+        // move replaces the file in one step. One temporary file name for each group is enough,
+        // because only the holder of the operation lock writes. A temporary file that a crashed
+        // process left is overwritten here.
+        string tempFilePath = filePath + TempFileSuffix;
+        await File.WriteAllTextAsync(tempFilePath, json, cancellationToken);
+
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                // On Windows, File.Move cannot replace a file that another participant has open
+                // for reading, and participants read the leader file all the time.
+                if (OperatingSystem.IsWindows() && WindowsFileReplace.TryReplace(tempFilePath, filePath))
+                    return;
+
+                File.Move(tempFilePath, filePath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < MoveAttempts)
+            {
+                // On Windows the move fails while another program (a virus scanner, a backup tool,
+                // a reader that does not share the file for deletion) has one of the files open.
+                await Task.Delay(MoveRetryDelay, cancellationToken);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads the leader file for an acquisition attempt. A file that cannot be parsed counts as
+    /// no leader, so that a damaged file does not block the election for all time.
+    /// </summary>
+    private async Task<LeaderFileContent?> ReadLeaderFileForAcquireAsync(string filePath, string electionGroup, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ReadLeaderFileAsync(filePath, cancellationToken);
+        }
+        catch (JsonException ex)
+        {
+            logger.LogWarning(ex, "Error reading existing leader file for group {ElectionGroup}", electionGroup);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Reads and parses the leader file. The file is opened so that other processes can still
+    /// replace it and delete it while it is being read.
+    /// </summary>
+    /// <returns>The content, or <c>null</c> if there is no leader file.</returns>
+    private static async Task<LeaderFileContent?> ReadLeaderFileAsync(string filePath, CancellationToken cancellationToken)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                // FileShare.Delete lets the leader replace the file (heartbeat) and delete it (release)
+                // while another participant reads it. Without it, on Windows these operations fail
+                // whenever another participant is reading the file.
+                await using var fileStream = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(fileStream);
+                string content = await reader.ReadToEndAsync(cancellationToken);
+                return JsonSerializer.Deserialize<LeaderFileContent>(content);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // No leader, or the leader released between two calls.
+                return null;
+            }
+            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows() && attempt < ReadAttempts)
+            {
+                // On Windows, a file that was deleted while another handle had it open stays in
+                // the directory until that handle closes, and cannot be opened during that time.
+                // The file is gone a moment later.
+                await Task.Delay(ReadRetryDelay, cancellationToken);
+            }
+        }
     }
 }
