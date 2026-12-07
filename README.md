@@ -249,7 +249,7 @@ Set `AutoStart = false`. Then the service acquires the lock only when your code 
 
 ### 2. Acquire the Lock, Do the Work, Release the Lock
 
-`AcquireScopeAsync()` makes one attempt. It returns a scope when this instance has the lock, and `null` when another instance holds it. The lock is released when the scope is disposed.
+`AcquireScopeAsync()` makes one attempt. It returns a scope when the caller gets the lock, and `null` when another instance, or another caller in this instance, holds it. The lock is released when the scope is disposed.
 
 ```csharp
 public class NightlyReportJob
@@ -297,8 +297,8 @@ finally
 | Result | Meaning |
 |--------|---------|
 | `AcquireScopeAsync()` returns a scope, `TryAcquireAsync()` or `WaitForSlotAsync(timeout)` returns `true` | This instance holds the lock. |
-| `AcquireScopeAsync()` returns `null`, `TryAcquireAsync()` returns `false` | Another instance holds the lock. |
-| `WaitForSlotAsync(timeout)` returns `false` | This instance did not get the lock before the timeout. Another instance holds the lock, or the backend cannot be reached. `WaitForSlotAsync()` does not throw when the backend cannot be reached: the service writes a warning to the log and tries again. |
+| `AcquireScopeAsync()` returns `null`, `TryAcquireAsync()` returns `false` | Another instance holds the lock, or another caller in this instance holds it. |
+| `WaitForSlotAsync(timeout)` returns `false` | This caller did not get the lock before the timeout. Another instance or another caller in this instance holds the lock, or the backend cannot be reached. `WaitForSlotAsync()` does not throw when the backend cannot be reached: the service writes a warning to the log and tries again. |
 | `AcquireScopeAsync()` or `TryAcquireAsync()` throws an exception (not `OperationCanceledException`) | The backend cannot be reached. The service first retries `MaxRetryAttempts` times, then throws the exception of the provider. Your code must decide to skip the work or to do it without the lock. |
 
 While this instance holds the lock, the service sends a heartbeat every `HeartbeatInterval` (default 10 seconds). If the instance stops without a release, the lock becomes free after `HeartbeatTimeout` (default 30 seconds).
@@ -338,7 +338,7 @@ The locks are independent: to acquire or release one lock does not change the ot
 
 ### Limits
 
-- **The lock belongs to the application instance, not to the caller.** The lock keeps other instances out. It does not keep out other callers in the same instance: a second `AcquireScopeAsync()` or `TryAcquireAsync()` call in the same instance also succeeds while the first caller holds the lock, and the first release frees the lock for all of them ([#197](https://github.com/steingran/MultiLock/issues/197)). Use the lock from one place in each instance, for example a background job. If many callers in one instance need it, put a `SemaphoreSlim(1, 1)` around the calls.
+- **The lock is not re-entrant, and `ReleaseAsync()` does not know the caller.** The lock keeps out other instances and also other callers in the same instance: while one caller holds the lock, `AcquireScopeAsync()` returns `null` and `TryAcquireAsync()` returns `false` for each other call, and `WaitForSlotAsync()` waits. The service cannot identify callers, so a second acquire call by the caller that holds the lock also fails. `ReleaseAsync()` releases the lock of the instance, also when a different caller acquired it: call it only from the code that acquired the lock, or use `AcquireScopeAsync()`, where the scope releases only the lock that it acquired. This applies with `AutoStart = false`, the setting for a lock. `IsHolding` is the state of the instance and does not tell which caller holds the lock.
 - **No fencing tokens.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. MultiLock gives no token that a database or other resource can use to refuse writes from the old holder ([#200](https://github.com/steingran/MultiLock/issues/200)). Do not use the lock as the only protection for data that must never be written by two instances at the same time. `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost.
 
 ### When to Use Leader Election Instead
