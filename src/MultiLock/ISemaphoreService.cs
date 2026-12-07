@@ -4,6 +4,24 @@
 /// Defines the contract for a high-level distributed semaphore service.
 /// Provides automatic heartbeat renewal, retry logic, and lifecycle management.
 /// </summary>
+/// <remarks>
+/// <para>
+/// One service instance holds at most one slot, also when <see cref="MaxCount"/> is larger than 1.
+/// <see cref="MaxCount"/> limits the number of service instances that hold a slot at the same time.
+/// </para>
+/// <para>
+/// When <see cref="SemaphoreOptions.AutoStart"/> is false, the slot belongs to one caller at a time.
+/// While one caller holds the slot, <see cref="TryAcquireAsync"/> and <see cref="AcquireScopeAsync"/>
+/// from other callers in the same process return <c>false</c> and <c>null</c>, and
+/// <c>WaitForSlotAsync</c> waits until the slot is released. Thus the semaphore also excludes
+/// concurrent callers in one process, and with <see cref="MaxCount"/> = 1 it is a distributed lock.
+/// </para>
+/// <para>
+/// When <see cref="SemaphoreOptions.AutoStart"/> is true, the slot belongs to the service instance
+/// and not to a caller. The acquire and wait methods then report whether the instance holds its
+/// slot, and they do not exclude concurrent callers in the same process.
+/// </para>
+/// </remarks>
 public interface ISemaphoreService : IAsyncDisposable
 {
     /// <summary>
@@ -14,6 +32,11 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <summary>
     /// Gets a value indicating whether this participant currently holds a slot.
     /// </summary>
+    /// <remarks>
+    /// This is the state of the service instance. It does not tell which caller owns the slot. Use
+    /// the result of <see cref="TryAcquireAsync"/>, <see cref="AcquireScopeAsync"/> or
+    /// <c>WaitForSlotAsync</c> to know that your code owns the slot.
+    /// </remarks>
     bool IsHolding { get; }
 
     /// <summary>
@@ -46,17 +69,41 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <summary>
     /// Attempts to acquire a slot in the semaphore.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is false, a result of true makes the caller the
+    /// owner of the slot until <see cref="ReleaseAsync"/> is called or the slot is lost. While the
+    /// slot has an owner, each other call returns false, also when the semaphore has free slots:
+    /// one service instance holds at most one slot. A second call by the same caller also returns
+    /// false, because the service cannot identify callers.
+    /// </para>
+    /// <para>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is true, the slot belongs to the service. The
+    /// call returns true while the service holds its slot, for each caller and for each call.
+    /// </para>
+    /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
-    /// <returns>True if a slot was acquired; otherwise, false.</returns>
+    /// <returns>
+    /// True if the caller got the slot; false if the semaphore is full or, when
+    /// <see cref="SemaphoreOptions.AutoStart"/> is false, another caller in this process holds the slot.
+    /// </returns>
     Task<bool> TryAcquireAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Releases the currently held slot, if any.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// When <see cref="SemaphoreOptions.AutoStart"/> is false, the service does not acquire a slot
     /// again by itself after a release. When it is true, the service acquires a slot again after
     /// <see cref="SemaphoreOptions.AcquisitionInterval"/>.
+    /// </para>
+    /// <para>
+    /// If no slot is held, the call does nothing. The call does not identify the caller: it releases
+    /// the slot of the service instance, also when a different caller acquired it. Call it only from
+    /// the code that acquired the slot, or use <see cref="AcquireScopeAsync"/>, where a scope
+    /// releases only the slot that it acquired.
+    /// </para>
     /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     Task ReleaseAsync(CancellationToken cancellationToken = default);
@@ -65,9 +112,23 @@ public interface ISemaphoreService : IAsyncDisposable
     /// Attempts to acquire a slot and, on success, returns a disposable scope that releases the
     /// slot when disposed. Enables a scoped <c>await using</c> "acquire, do work, release" pattern.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is false, only one scope is open at a time for
+    /// one service instance: while a caller holds the slot, the call returns <c>null</c>. A scope
+    /// releases only the slot that it acquired. If that slot was released or lost before, disposing
+    /// the scope does nothing, also when another caller holds the slot now. Disposing a scope more
+    /// than one time releases the slot one time.
+    /// </para>
+    /// <para>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is true, the slot belongs to the service. Each
+    /// call returns a scope while the service holds its slot, and disposing a scope releases the slot
+    /// of the service. Use <see cref="SemaphoreOptions.AutoStart"/> = false for scopes.
+    /// </para>
+    /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>
-    /// A <see cref="SemaphoreAcquisition"/> if a slot was acquired; otherwise <c>null</c>.
+    /// A <see cref="SemaphoreAcquisition"/> if the caller got the slot; otherwise <c>null</c>.
     /// </returns>
     Task<SemaphoreAcquisition?> AcquireScopeAsync(CancellationToken cancellationToken = default);
 
@@ -75,8 +136,20 @@ public interface ISemaphoreService : IAsyncDisposable
     /// Waits until a slot is acquired or the operation is cancelled.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// When <see cref="SemaphoreOptions.AutoStart"/> is false, this call makes the service try to
     /// acquire a slot every <see cref="SemaphoreOptions.AcquisitionInterval"/> until the wait ends.
+    /// When the wait completes with success, the caller is the owner of the slot and must release it
+    /// with <see cref="ReleaseAsync"/>. If another caller in this process holds the slot, the call
+    /// waits until that caller releases it. When more than one caller waits, one of them gets the
+    /// slot after each release; the order is not specified. Do not call this from code that already
+    /// holds the slot: the service cannot identify callers, so that wait does not complete until
+    /// the slot is released.
+    /// </para>
+    /// <para>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is true, the wait completes when the service
+    /// holds its slot, for each caller.
+    /// </para>
     /// </remarks>
     /// <param name="timeout">The maximum time to wait for a slot.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
@@ -87,8 +160,20 @@ public interface ISemaphoreService : IAsyncDisposable
     /// Waits until a slot is acquired or the operation is cancelled.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// When <see cref="SemaphoreOptions.AutoStart"/> is false, this call makes the service try to
     /// acquire a slot every <see cref="SemaphoreOptions.AcquisitionInterval"/> until the wait ends.
+    /// When the wait completes with success, the caller is the owner of the slot and must release it
+    /// with <see cref="ReleaseAsync"/>. If another caller in this process holds the slot, the call
+    /// waits until that caller releases it. When more than one caller waits, one of them gets the
+    /// slot after each release; the order is not specified. Do not call this from code that already
+    /// holds the slot: the service cannot identify callers, so that wait does not complete until
+    /// the slot is released.
+    /// </para>
+    /// <para>
+    /// When <see cref="SemaphoreOptions.AutoStart"/> is true, the wait completes when the service
+    /// holds its slot, for each caller.
+    /// </para>
     /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that completes when a slot is acquired.</returns>
