@@ -224,4 +224,97 @@ public static class ConsulServiceCollectionExtensions
             },
             configureSemaphoreOptions);
     }
+
+    // Keyed Semaphore Methods
+
+    /// <summary>
+    /// Adds a named (keyed) Consul semaphore to the dependency injection container.
+    /// Use this to have more than one semaphore in the same application.
+    /// Each named semaphore gets its own provider, its own provider options and its own semaphore options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the Consul options of this semaphore.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedConsulSemaphore(
+        this IServiceCollection services,
+        string name,
+        Action<ConsulSemaphoreOptions> configureOptions,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedSemaphore(
+            name,
+            serviceProvider => CreateKeyedSemaphoreProvider(serviceProvider, name),
+            configureSemaphoreOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) Consul semaphore to the dependency injection container with address.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="address">The Consul server address.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedConsulSemaphore(
+        this IServiceCollection services,
+        string name,
+        string address,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        return services.AddKeyedConsulSemaphore(
+            name,
+            options => options.Address = address,
+            configureSemaphoreOptions);
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) Consul semaphore to the dependency injection container with address and token.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="address">The Consul server address.</param>
+    /// <param name="token">The Consul ACL token.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedConsulSemaphore(
+        this IServiceCollection services,
+        string name,
+        string address,
+        string token,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        return services.AddKeyedConsulSemaphore(
+            name,
+            options =>
+            {
+                options.Address = address;
+                options.Token = token;
+            },
+            configureSemaphoreOptions);
+    }
+
+    private static ConsulSemaphoreProvider CreateKeyedSemaphoreProvider(IServiceProvider serviceProvider, string name)
+    {
+        ConsulSemaphoreOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<ConsulSemaphoreOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<ConsulSemaphoreProvider>(serviceProvider, Options.Create(options));
+    }
 }

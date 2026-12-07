@@ -232,4 +232,100 @@ public static class PostgreSqlServiceCollectionExtensions
             },
             configureSemaphoreOptions);
     }
+
+    // Keyed Semaphore Methods
+
+    /// <summary>
+    /// Adds a named (keyed) PostgreSQL semaphore to the dependency injection container.
+    /// Use this to have more than one semaphore in the same application.
+    /// Each named semaphore gets its own provider, its own provider options and its own semaphore options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the PostgreSQL options of this semaphore.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedPostgreSqlSemaphore(
+        this IServiceCollection services,
+        string name,
+        Action<PostgreSqlSemaphoreOptions> configureOptions,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedSemaphore(
+            name,
+            serviceProvider => CreateKeyedSemaphoreProvider(serviceProvider, name),
+            configureSemaphoreOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) PostgreSQL semaphore to the dependency injection container with connection string.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="connectionString">The PostgreSQL connection string.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedPostgreSqlSemaphore(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        return services.AddKeyedPostgreSqlSemaphore(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureSemaphoreOptions);
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) PostgreSQL semaphore to the dependency injection container with connection string and table configuration.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="connectionString">The PostgreSQL connection string.</param>
+    /// <param name="tableName">The name of the semaphore table.</param>
+    /// <param name="schemaName">The schema name for the semaphore table.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedPostgreSqlSemaphore(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        string tableName,
+        string schemaName = "public",
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        return services.AddKeyedPostgreSqlSemaphore(
+            name,
+            options =>
+            {
+                options.ConnectionString = connectionString;
+                options.TableName = tableName;
+                options.SchemaName = schemaName;
+            },
+            configureSemaphoreOptions);
+    }
+
+    private static PostgreSqlSemaphoreProvider CreateKeyedSemaphoreProvider(IServiceProvider serviceProvider, string name)
+    {
+        PostgreSqlSemaphoreOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<PostgreSqlSemaphoreOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<PostgreSqlSemaphoreProvider>(serviceProvider, Options.Create(options));
+    }
 }

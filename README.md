@@ -330,9 +330,41 @@ After `WaitForSlotAsync()` or `TryAcquireAsync()`, read the token from `_lock.Fe
 
 While this instance holds the lock, the service sends a heartbeat every `HeartbeatInterval` (default 10 seconds). If the instance stops without a release, the lock becomes free after `HeartbeatTimeout` (default 30 seconds).
 
+### More Than One Lock
+
+To use more than one lock in an application, register each lock with a unique name. Use the `AddKeyed...Semaphore` method of the provider. The name is also the `SemaphoreName` of the lock:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlSemaphore("nightly-report", connectionString, options =>
+{
+    options.MaxCount = 1;      // One holder (the default)
+    options.AutoStart = false; // Acquire only when your code asks for the lock
+});
+builder.Services.AddKeyedPostgreSqlSemaphore("data-migration", connectionString, options =>
+{
+    options.MaxCount = 1;
+    options.AutoStart = false;
+});
+```
+
+Inject each lock with `[FromKeyedServices(name)]`, then use it as shown in step 2:
+
+```csharp
+public class NightlyReportJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public NightlyReportJob([FromKeyedServices("nightly-report")] ISemaphoreService semaphore)
+    {
+        _lock = semaphore;
+    }
+}
+```
+
+The locks are independent: to acquire or release one lock does not change the others. See [Multiple Semaphores](#multiple-semaphores) for the details.
+
 ### Limits
 
-- **One lock per application.** An application can register one semaphore, so it has one lock name. Named locks are not available yet ([#199](https://github.com/steingran/MultiLock/issues/199)). If you need more than one lock, use [named leader elections](#multiple-elections).
 - **The lock is not re-entrant, and `ReleaseAsync()` does not know the caller.** The lock keeps out other instances and also other callers in the same instance: while one caller holds the lock, `AcquireScopeAsync()` returns `null` and `TryAcquireAsync()` returns `false` for each other call, and `WaitForSlotAsync()` waits. The service cannot identify callers, so a second acquire call by the caller that holds the lock also fails. `ReleaseAsync()` releases the lock of the instance, also when a different caller acquired it: call it only from the code that acquired the lock, or use `AcquireScopeAsync()`, where the scope releases only the lock that it acquired. This applies with `AutoStart = false`, the setting for a lock. `IsHolding` is the state of the instance and does not tell which caller holds the lock.
 - **The lock can be lost while your code works.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. The lock alone cannot prevent this. The fencing token is the protection: send `FencingToken` with each write, and let the resource refuse a token that is lower than the highest token it has seen. See [Protect Writes with the Fencing Token](#protect-writes-with-the-fencing-token). `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost, but that can be later than the first write of the new holder. These limits stay:
   - The resource must do the check. If it cannot compare and store a number in the same operation as the write, the token does not protect it. Then do not use the lock as the only protection for data that two instances must never write at the same time.
@@ -343,7 +375,6 @@ While this instance holds the lock, the service sends a heartbeat every `Heartbe
 
 Leader election can do the same "acquire, do the work, release" pattern with `TryAcquireLeadershipAsync()` and `StepDownAsync()`. See [Releasing Leadership and Stepping Down](#releasing-leadership-and-stepping-down). Use it when:
 
-- you need more than one lock in an application: each [named election](#multiple-elections) is a separate lock,
 - you want a result that separates "another instance holds the lock" from "the backend cannot be reached" without an exception: see `TryAcquireLeadershipWithResultAsync()` in [Acquiring Leadership on Demand](#acquiring-leadership-on-demand),
 - one instance must do the work for a long time, and another instance must take over when it fails.
 
@@ -1103,6 +1134,53 @@ builder.Services.AddFileSystemSemaphore(
 | `RetryMaxDelay` | Maximum delay between retries | 5 seconds |
 | `AutoStart` | When `true`, the service acquires a slot when it starts, holds it, and acquires it again after a release or loss. When `false`, the service acquires a slot only on `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. See [AutoStart](#autostart-hold-a-slot-or-acquire-on-demand). | true |
 | `EnableDetailedLogging` | Enable verbose logging | false |
+
+### Multiple Semaphores
+
+An application can use more than one semaphore, for example one lock for a nightly report and one for a data migration, or a lock and a rate limiter. Register each semaphore with a unique name by using the `AddKeyed...Semaphore` methods, and inject it with `[FromKeyedServices(name)]`:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlSemaphore("nightly-report", connectionString, options =>
+{
+    options.AutoStart = false; // MaxCount is 1 by default: a distributed lock
+});
+builder.Services.AddKeyedPostgreSqlSemaphore("data-migration", connectionString, options =>
+{
+    options.AutoStart = false;
+});
+
+public class MigrationJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public MigrationJob([FromKeyedServices("data-migration")] ISemaphoreService @lock)
+    {
+        _lock = @lock;
+    }
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+        if (scope == null)
+            return; // Another instance runs the migration.
+
+        // ...
+    }
+}
+```
+
+Each named semaphore:
+
+- has its own `ISemaphoreService`, provider instance, provider options and `SemaphoreOptions` (a named options instance, so `IOptionsMonitor<SemaphoreOptions>.Get(name)` returns them),
+- runs as its own hosted service,
+- uses its name as the `SemaphoreName`, unless you set `SemaphoreName` in the options,
+- has its own `HolderId` and its own slot: to hold or release one semaphore does not affect the others.
+
+Every provider has `AddKeyed...Semaphore` methods (`AddKeyedInMemorySemaphore`, `AddKeyedRedisSemaphore`, `AddKeyedSqlServerSemaphore` and so on). To use your own provider, call `AddKeyedSemaphore<TProvider>(name)` or `AddKeyedSemaphore(name, serviceProvider => ...)`.
+
+You can use one unkeyed semaphore (`AddXxxSemaphore`, injected as plain `ISemaphoreService`) together with any number of named semaphores. Options for the unkeyed semaphore do not apply to the named semaphores.
+
+> **Note:** A second named semaphore with the same name throws an `InvalidOperationException`. The names must be known at startup. A lock on a key that is known only at run time (for example `order:123`) is not supported.
 
 ### Semaphore vs Leader Election
 
