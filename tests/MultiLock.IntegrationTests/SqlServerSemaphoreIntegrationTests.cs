@@ -1,6 +1,7 @@
 ﻿using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using MultiLock.Exceptions;
 using MultiLock.SqlServer;
 using Shouldly;
 using Xunit;
@@ -472,6 +473,92 @@ public class SqlServerSemaphoreIntegrationTests : IAsyncLifetime
         holders.Count.ShouldBe(2);
         holders.ShouldAllBe(h => h.FencingToken == null);
         (await provider.UpdateHeartbeatAsync(semaphoreName, "new-holder", metadata)).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenLoginMayNotAlterTheTable_ShouldWorkWithoutToken()
+    {
+        // Arrange: the table and the index of version 2.1.0, and a login that can read and write
+        // the rows but is not permitted to change the table.
+        await CreateTableOfEarlierVersionAsync();
+        await ExecuteAsync($@"
+            CREATE INDEX IX_{tableName}_SemaphoreName_LastHeartbeat
+                ON [{SchemaName}].[{tableName}] (SemaphoreName, LastHeartbeat);");
+
+        string loginName = $"ml_limited_{Guid.NewGuid():N}";
+        string loginPassword = $"Ml!{Guid.NewGuid():N}";
+        await ExecuteAsync($@"
+            CREATE LOGIN [{loginName}] WITH PASSWORD = N'{loginPassword}', CHECK_POLICY = OFF;
+            CREATE USER [{loginName}] FOR LOGIN [{loginName}];
+            GRANT SELECT, INSERT, UPDATE, DELETE ON [{SchemaName}].[{tableName}] TO [{loginName}];");
+
+        try
+        {
+            var options = CreateOptions();
+            options.ConnectionString = new SqlConnectionStringBuilder(ConnectionString)
+            {
+                UserID = loginName,
+                Password = loginPassword,
+                // No pooled connection must stay open, or the login cannot be dropped.
+                Pooling = false
+            }.ConnectionString;
+            var metadata = new Dictionary<string, string>();
+            using var provider = new SqlServerSemaphoreProvider(Options.Create(options), logger);
+
+            // Act: AutoCreateTable is on, so the provider tries to add the column and is refused.
+            SemaphoreAcquireResult renewal = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            SemaphoreAcquireResult newHolder = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            SemaphoreAcquireResult full = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "third-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            IReadOnlyList<SemaphoreHolder> holders = await provider.GetHoldersAsync(semaphoreName);
+
+            // Assert: the store continues to work, and the provider gives no token.
+            renewal.ShouldBe(SemaphoreAcquireResult.Success(null));
+            newHolder.ShouldBe(SemaphoreAcquireResult.Success(null));
+            full.ShouldBe(SemaphoreAcquireResult.NotAcquired);
+            holders.Count.ShouldBe(2);
+            holders.ShouldAllBe(h => h.FencingToken == null);
+            (await provider.UpdateHeartbeatAsync(semaphoreName, "new-holder", metadata)).ShouldBeTrue();
+        }
+        finally
+        {
+            await ExecuteAsync($@"
+                DROP USER IF EXISTS [{loginName}];
+                DROP LOGIN [{loginName}];");
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenColumnCheckFails_ShouldThrowAndNotGuess()
+    {
+        // Arrange: the database does not exist, so the check for the column cannot run. With
+        // AutoCreateTable = false this check is the first statement of the provider.
+        var options = CreateOptions();
+        options.AutoCreateTable = false;
+        options.ConnectionString = new SqlConnectionStringBuilder(ConnectionString)
+        {
+            InitialCatalog = $"missing_{Guid.NewGuid():N}",
+            ConnectRetryCount = 0,
+            Pooling = false
+        }.ConnectionString;
+        using var provider = new SqlServerSemaphoreProvider(Options.Create(options), logger);
+
+        // Act & Assert: the provider does not continue without knowing whether tokens are available.
+        SemaphoreProviderException exception = await Should.ThrowAsync<SemaphoreProviderException>(
+            () => provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "holder-1", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5)));
+        exception.Message.ShouldContain("fencing token column");
+    }
+
+    private static async Task ExecuteAsync(string sql)
+    {
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync();
     }
 
     // The DDL that version 2.1.0 ran, and one holder as that version inserted it.

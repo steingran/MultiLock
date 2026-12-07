@@ -497,13 +497,6 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
         }
     }
 
-    private int CountHolders(string semaphoreDir)
-    {
-        if (!Directory.Exists(semaphoreDir))
-            return 0;
-        return GetHolderFiles(semaphoreDir).Length;
-    }
-
     // Returns the holder files of a semaphore. The lock file and the fencing token file are not
     // holder files, also when the configured file extension matches their names. This is
     // important for the cleanup, which deletes a holder file that it cannot parse.
@@ -580,6 +573,27 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
         WriteFileAtomically(filePath, json);
     }
 
+    // On Windows the replace fails for a short time while another process has the target file
+    // open, for example a virus scanner that reads the file that was written a moment ago. The
+    // fencing token file is replaced on each new acquisition, so this is tried again a few times
+    // before the error is passed on.
+    private static void ReplaceFile(string tempPath, string filePath)
+    {
+        const int maxAttempts = 5;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(tempPath, filePath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < maxAttempts && (ex is IOException or UnauthorizedAccessException))
+            {
+                Thread.Sleep(20 * attempt);
+            }
+        }
+    }
+
     private static void WriteFileAtomically(string filePath, string json)
     {
         // Write atomically: serialise into a uniquely-named temp file in the same directory,
@@ -593,7 +607,7 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
         try
         {
             File.WriteAllText(tempPath, json);
-            File.Move(tempPath, filePath, overwrite: true);
+            ReplaceFile(tempPath, filePath);
         }
         catch
         {

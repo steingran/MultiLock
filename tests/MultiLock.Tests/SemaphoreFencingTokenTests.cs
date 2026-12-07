@@ -199,6 +199,23 @@ public class SemaphoreFencingTokenTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TryAcquireAsync_WithAutoStartWhenSemaphoreIsFull_ShouldReturnFalseWithoutToken()
+    {
+        // Arrange: another holder has the only slot.
+        (await provider.TryAcquireAsync(semaphoreName, "other-holder", 1, noMetadata, TimeSpan.FromMinutes(5)))
+            .ShouldBeTrue();
+        SemaphoreService service = CreateService(autoStart: true);
+
+        // Act
+        bool acquired = await service.TryAcquireAsync();
+
+        // Assert
+        acquired.ShouldBeFalse();
+        service.FencingToken.ShouldBeNull();
+        service.CurrentStatus.FencingToken.ShouldBeNull();
+    }
+
+    [Fact]
     public async Task FencingToken_WithAutoStart_IsAvailableOnServiceAndScope()
     {
         SemaphoreService service = CreateService(autoStart: true);

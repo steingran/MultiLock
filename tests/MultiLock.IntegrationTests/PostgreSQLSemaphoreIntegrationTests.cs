@@ -1,5 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using MultiLock.Exceptions;
 using MultiLock.PostgreSQL;
 using Npgsql;
 using Shouldly;
@@ -459,6 +460,75 @@ public class PostgreSqlSemaphoreIntegrationTests : IAsyncLifetime
         holders.Count.ShouldBe(2);
         holders.ShouldAllBe(h => h.FencingToken == null);
         (await provider.UpdateHeartbeatAsync(semaphoreName, "new-holder", metadata)).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenColumnCannotBeAdded_ShouldWorkWithoutToken()
+    {
+        // Arrange: the table of version 2.1.0 with a child table. PostgreSQL refuses to add an
+        // identity column to a table that has child tables, so the ALTER TABLE of the provider
+        // fails, as it does for a role that is not permitted to change the table.
+        await CreateTableOfEarlierVersionAsync();
+        string childTableName = $"{tableName}_child";
+        await ExecuteAsync($"CREATE TABLE {schemaName}.{childTableName} () INHERITS ({schemaName}.{tableName});");
+
+        try
+        {
+            var options = CreateOptions();
+            var metadata = new Dictionary<string, string>();
+            using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+            // Act
+            SemaphoreAcquireResult renewal = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            SemaphoreAcquireResult newHolder = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            SemaphoreAcquireResult full = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "third-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            IReadOnlyList<SemaphoreHolder> holders = await provider.GetHoldersAsync(semaphoreName);
+
+            // Assert: the store continues to work, and the provider gives no token.
+            renewal.ShouldBe(SemaphoreAcquireResult.Success(null));
+            newHolder.ShouldBe(SemaphoreAcquireResult.Success(null));
+            full.ShouldBe(SemaphoreAcquireResult.NotAcquired);
+            holders.Count.ShouldBe(2);
+            holders.ShouldAllBe(h => h.FencingToken == null);
+            (await provider.UpdateHeartbeatAsync(semaphoreName, "new-holder", metadata)).ShouldBeTrue();
+        }
+        finally
+        {
+            await ExecuteAsync($"DROP TABLE IF EXISTS {schemaName}.{childTableName};");
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenColumnCheckFails_ShouldThrowAndNotGuess()
+    {
+        // Arrange: the database does not exist, so the check for the column cannot run. With
+        // AutoCreateTable = false this check is the first statement of the provider.
+        var options = CreateOptions();
+        options.AutoCreateTable = false;
+        options.ConnectionString = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Database = $"missing_{Guid.NewGuid():N}",
+            Pooling = false
+        }.ConnectionString;
+        using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+        // Act & Assert: the provider does not continue without knowing whether tokens are available.
+        SemaphoreProviderException exception = await Should.ThrowAsync<SemaphoreProviderException>(
+            () => provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "holder-1", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5)));
+        exception.Message.ShouldContain("fencing token column");
+    }
+
+    private static async Task ExecuteAsync(string sql)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync();
     }
 
     // The DDL that version 2.1.0 ran, and one holder as that version inserted it.

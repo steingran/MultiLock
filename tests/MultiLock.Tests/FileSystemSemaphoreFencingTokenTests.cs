@@ -81,12 +81,15 @@ public class FileSystemSemaphoreFencingTokenTests : IDisposable
         holders.ShouldHaveSingleItem().FencingToken.ShouldBe(first.FencingToken);
     }
 
-    [Fact]
-    public async Task CounterFile_ShouldNotBeCountedOrCleanedUpAsHolder()
+    [Theory]
+    [InlineData(FileSystemSemaphoreProvider.FencingTokenFileName)]
+    [InlineData(FileSystemSemaphoreProvider.LockFileName)]
+    public async Task CounterAndLockFile_ShouldNotBeCountedOrCleanedUpAsHolder(string fileExtension)
     {
-        // With this extension the counter file matches the search pattern for holder files. It
-        // must not be counted as a holder, and the cleanup must not delete it as a corrupt file.
-        FileSystemSemaphoreProvider provider = CreateProvider(FileSystemSemaphoreProvider.FencingTokenFileName);
+        // With these extensions the counter file or the lock file matches the search pattern for
+        // holder files. Such a file must not be counted as a holder, and the cleanup must not
+        // delete it as a corrupt file.
+        FileSystemSemaphoreProvider provider = CreateProvider(fileExtension);
 
         SemaphoreAcquireResult first = await provider.TryAcquireWithFencingTokenAsync(semaphoreName, "h1", 1, noMetadata, slotTimeout);
         (await provider.GetCurrentCountAsync(semaphoreName, slotTimeout)).ShouldBe(1);
