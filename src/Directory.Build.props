@@ -38,7 +38,7 @@
     <RepositoryType>git</RepositoryType>
     <PackageIcon>logo.png</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageTags>leader-election;distributed-systems;high-availability;failover</PackageTags>
+    <PackageTags>leader-election;distributed-systems;high-availability;failover;distributed-lock;lock;mutex;distributed-semaphore</PackageTags>
   </PropertyGroup>
 
   <!-- Documentation Generation -->
