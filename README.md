@@ -292,6 +292,33 @@ finally
 
 `TryAcquireAsync()` with `ReleaseAsync()` in a `finally` block works the same way as `AcquireScopeAsync()`. `WaitForSlotAsync()` tries again every `AcquisitionInterval` (default 5 seconds).
 
+### Protect Writes with the Fencing Token
+
+Each time the lock is acquired, it gets a fencing token: a number that is larger than the token of each earlier holder of the same lock. Read the token after you acquired the lock and send it with each write. The resource stores the highest token it has seen and refuses a lower one:
+
+```csharp
+await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+
+if (scope is null)
+    return; // Another instance holds the lock and does the work
+
+long token = scope.FencingToken
+    ?? throw new InvalidOperationException("This provider gives no fencing token.");
+
+// The database does the check and the write in one statement. If a newer holder
+// has written, its token is higher and this UPDATE changes no row.
+int rows = await connection.ExecuteAsync(
+    @"UPDATE reports
+      SET content = @content, last_token = @token
+      WHERE id = @id AND last_token <= @token",
+    new { id, content, token });
+
+if (rows == 0)
+    throw new InvalidOperationException("The lock was lost: a newer holder has written.");
+```
+
+After `WaitForSlotAsync()` or `TryAcquireAsync()`, read the token from `_lock.FencingToken`. Read it one time, immediately after you acquired the lock, and keep the value. [Fencing Tokens](#fencing-tokens) explains the check, the token source of each provider and the cases in which the token is `null`.
+
 ### Results
 
 | Result | Meaning |
@@ -339,7 +366,10 @@ The locks are independent: to acquire or release one lock does not change the ot
 ### Limits
 
 - **The lock is not re-entrant, and `ReleaseAsync()` does not know the caller.** The lock keeps out other instances and also other callers in the same instance: while one caller holds the lock, `AcquireScopeAsync()` returns `null` and `TryAcquireAsync()` returns `false` for each other call, and `WaitForSlotAsync()` waits. The service cannot identify callers, so a second acquire call by the caller that holds the lock also fails. `ReleaseAsync()` releases the lock of the instance, also when a different caller acquired it: call it only from the code that acquired the lock, or use `AcquireScopeAsync()`, where the scope releases only the lock that it acquired. This applies with `AutoStart = false`, the setting for a lock. `IsHolding` is the state of the instance and does not tell which caller holds the lock.
-- **No fencing tokens.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. MultiLock gives no token that a database or other resource can use to refuse writes from the old holder ([#200](https://github.com/steingran/MultiLock/issues/200)). Do not use the lock as the only protection for data that must never be written by two instances at the same time. `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost.
+- **The lock can be lost while your code works.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. The lock alone cannot prevent this. The fencing token is the protection: send `FencingToken` with each write, and let the resource refuse a token that is lower than the highest token it has seen. See [Protect Writes with the Fencing Token](#protect-writes-with-the-fencing-token). `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost, but that can be later than the first write of the new holder. These limits stay:
+  - The resource must do the check. If it cannot compare and store a number in the same operation as the write, the token does not protect it. Then do not use the lock as the only protection for data that two instances must never write at the same time.
+  - The token can be `null`: with your own provider that does not implement `IFencingTokenSemaphoreProvider`, with a SQL Server or PostgreSQL table to which the provider could not add the token column, and for a lock that an earlier version of MultiLock acquired. The In-Memory provider gives tokens in one process only. See the table and the notes in [Fencing Tokens](#fencing-tokens).
+  - Leader election has no fencing tokens yet ([#200](https://github.com/steingran/MultiLock/issues/200)). If you use a [named election](#multiple-elections) as a lock, the old leader can still write after it lost the leadership.
 
 ### When to Use Leader Election Instead
 
@@ -988,6 +1018,65 @@ await foreach (var change in semaphore.GetStatusChangesAsync(cancellationToken))
     }
 }
 ```
+
+### Fencing Tokens
+
+A slot is a lease that heartbeats keep alive. If a holder is paused or cut off for longer than `HeartbeatTimeout` (a long garbage collection, a frozen container, a slow network call), another instance can acquire the slot while the first holder continues to work. The first holder cannot know this before its next heartbeat. Thus a lock (`MaxCount = 1`) prevents duplicate work in the normal case, but it is not a guarantee by itself that only one holder writes.
+
+A fencing token closes this gap. Each acquisition of a slot gets a number (`long`) that is larger than the number of each earlier acquisition of the same semaphore, in all instances. The number stays the same while heartbeats renew the slot. A new acquisition after a release or after a lost slot gets a new, larger number. Send the token with each write, and let the resource that you protect refuse a write whose token is smaller than the largest token it has stored:
+
+```csharp
+await using SemaphoreAcquisition? slot = await semaphore.AcquireScopeAsync(cancellationToken);
+if (slot == null)
+    return; // another instance holds the lock
+
+long token = slot.FencingToken
+    ?? throw new InvalidOperationException("This provider gives no fencing token.");
+
+// The database does the check and the write in one statement. A holder that lost
+// the lock has a smaller token than the new holder, so its UPDATE changes no row.
+int rows = await connection.ExecuteAsync(
+    @"UPDATE accounts
+      SET balance = @balance, last_token = @token
+      WHERE id = @id AND last_token <= @token",
+    new { id, balance, token });
+
+if (rows == 0)
+    throw new InvalidOperationException("The lock was lost: a newer holder has written.");
+```
+
+Use `last_token <= @token` if one holder makes more than one write, and `last_token < @token` if each acquisition writes one time. The check must be in the resource (a `WHERE` clause, a conditional write, a compare-and-set): a check in your own process has the same problem as the lock.
+
+Where to read the token:
+
+- `SemaphoreAcquisition.FencingToken`, on the scope from `AcquireScopeAsync()`. The scope keeps the token of its own acquisition.
+- `ISemaphoreService.FencingToken` (the same value as `CurrentStatus.FencingToken`), after `TryAcquireAsync()` returned `true` or `WaitForSlotAsync()` completed. Read it one time, immediately after you acquired the slot, and keep the value. It is `null` while the service holds no slot, and after a lost slot is acquired again it is the token of the new acquisition.
+- `SemaphoreHolder.FencingToken`, for each holder in `GetSemaphoreInfoAsync()` (not with Consul).
+
+The token is `long?`. It is `null` when the provider cannot give a correct token; the library does not use a timestamp or another number in its place.
+
+| Provider | Token | Source |
+|----------|-------|--------|
+| SQL Server | Yes | Identity column `FencingToken` of the holders table |
+| PostgreSQL | Yes | Identity column `fencing_token` of the semaphore table |
+| Redis | Yes | Counter key `{prefix:name}:fencing`, incremented with `INCR` in the acquire script |
+| Azure Blob Storage | Yes | Counter blob `{name}.fencing-token`, incremented with a conditional write (ETag) |
+| File System | Yes | Counter file `.fencing-token` in the directory of the semaphore |
+| Consul | Yes | Raft index of the write that acquired the holder key |
+| ZooKeeper | Yes | `czxid` (transaction ID of the create operation) of the holder node |
+| In-Memory | Yes, in one process | Counter in the provider instance; it starts again when the process restarts |
+| Your own `ISemaphoreProvider` | Only if it also implements `IFencingTokenSemaphoreProvider` | |
+
+Notes:
+
+- Tokens increase, but they are not consecutive. Only compare them; do not expect `n + 1`.
+- Tokens of different semaphore names are not related. Keep one `last_token` for each resource that one semaphore protects.
+- A fencing token is for a lock (`MaxCount = 1`). With a larger `MaxCount` more than one holder writes at the same time, and a token cannot put those writes in order. With Consul and ZooKeeper, two acquisitions that overlap in time can then also complete in the opposite order of their tokens.
+- **Existing SQL Server and PostgreSQL tables:** with `AutoCreateTable = true` the provider adds the column the first time it runs. If `AutoCreateTable` is `false`, or the account is not permitted to change the table, the provider works as before and the token is `null`. To add the column yourself, run `ALTER TABLE [dbo].[SemaphoreHolders] ADD FencingToken BIGINT IDENTITY(1,1) NOT NULL` (SQL Server) or `ALTER TABLE public.semaphore_holders ADD COLUMN fencing_token BIGINT GENERATED BY DEFAULT AS IDENTITY` (PostgreSQL), with your schema and table names.
+- **Slots that an earlier version acquired** have no token (SQL tables excepted: the new column gives them one). The token is `null` until the slot is released and acquired again. Update all instances before you rely on tokens: an instance with an earlier version acquires slots without a token.
+- **A token belongs to an acquisition by one holder ID.** Each instance must have its own `HolderId` (the default is unique for each service instance). Two instances with the same `HolderId` are one holder for the store: they share the slot and the token, and the lock does not separate them. For the same reason, if the service reports a lost slot while its record in the store was not expired (for example after repeated write conflicts in Azure Blob Storage), the next acquisition renews that record and has the same token. This is safe with `MaxCount = 1`: no other holder acquired the lock in between.
+- **Do not set a counter back.** Do not delete the Redis counter key, the counter blob or the counter file, and do not truncate the SQL table or restart its identity. In Redis the counter is only as durable as your Redis: after a data loss, a restore of an old snapshot, or a failover to a replica that did not receive the last increment, tokens can repeat. A Consul datacenter or ZooKeeper ensemble that is built again from empty also starts its index again.
+- If the counter blob or counter file does not contain a number, the provider logs an error, continues to work, and gives `null` as the token until you repair it.
 
 ### Provider-Specific Configuration
 

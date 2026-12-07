@@ -9,7 +9,8 @@ namespace MultiLock.IntegrationTests;
 [Collection("Redis")]
 public class RedisSemaphoreIntegrationTests : IAsyncLifetime
 {
-    private const string ConnectionString = "localhost:6379";
+    private static readonly string ConnectionString =
+        Environment.GetEnvironmentVariable("MULTILOCK_REDIS_CONNECTION") ?? "localhost:6379";
     private readonly ILogger<RedisSemaphoreProvider> logger;
     private readonly string keyPrefix;
 
@@ -241,6 +242,74 @@ public class RedisSemaphoreIntegrationTests : IAsyncLifetime
         using var verificationProvider = new RedisSemaphoreProvider(Options.Create(options), logger);
         int reportedCount = await verificationProvider.GetCurrentCountAsync("test-semaphore", TimeSpan.FromMinutes(5));
         reportedCount.ShouldBe(maxCount);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes that use the same Redis.
+        var options = CreateOptions();
+        using var provider1 = new RedisSemaphoreProvider(Options.Create(options), logger);
+        using var provider2 = new RedisSemaphoreProvider(Options.Create(options), logger);
+
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(provider1, provider2, "fencing-semaphore");
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ConcurrentAcquirers_ShouldGetDistinctTokens()
+    {
+        var options = CreateOptions();
+        using var provider = new RedisSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        const int holders = 20;
+
+        SemaphoreAcquireResult[] results = await Task.WhenAll(Enumerable.Range(0, holders).Select(i =>
+            provider.TryAcquireWithFencingTokenAsync("fencing-concurrent", $"holder-{i}", holders, metadata, TimeSpan.FromMinutes(5))));
+
+        results.ShouldAllBe(r => r.Acquired && r.FencingToken != null);
+        results.Select(r => r.FencingToken!.Value).Distinct().Count().ShouldBe(holders);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_SlotFromEarlierVersion_ShouldHaveNoTokenUntilAcquiredAgain()
+    {
+        // Arrange: a holder in the format of version 2.1.0, which stored no fencing token.
+        const string semaphore = "fencing-old-format";
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        using var provider = new RedisSemaphoreProvider(Options.Create(options), logger);
+
+        await using (StackExchange.Redis.ConnectionMultiplexer redis =
+            await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(ConnectionString))
+        {
+            StackExchange.Redis.IDatabase database = redis.GetDatabase(options.Database);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string oldJson = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                HolderId = "old-holder",
+                AcquiredAt = now,
+                Metadata = new Dictionary<string, string>()
+            });
+            await database.SortedSetAddAsync($"{{{keyPrefix}:{semaphore}}}:holders", "old-holder", now.ToUnixTimeMilliseconds());
+            await database.HashSetAsync($"{{{keyPrefix}:{semaphore}}}:data", "old-holder", oldJson);
+        }
+
+        // Act
+        SemaphoreAcquireResult renewal = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        SemaphoreAcquireResult newHolder = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        IReadOnlyList<SemaphoreHolder> holders = await provider.GetHoldersAsync(semaphore);
+        await provider.ReleaseAsync(semaphore, "old-holder");
+        SemaphoreAcquireResult oldHolderAgain = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+
+        // Assert: the old slot is renewed without an invented token. New acquisitions get tokens.
+        renewal.ShouldBe(SemaphoreAcquireResult.Success(null));
+        long newToken = newHolder.FencingToken.ShouldNotBeNull();
+        holders.Single(h => h.HolderId == "old-holder").FencingToken.ShouldBeNull();
+        holders.Single(h => h.HolderId == "new-holder").FencingToken.ShouldBe(newToken);
+        oldHolderAgain.FencingToken.ShouldNotBeNull().ShouldBeGreaterThan(newToken);
     }
 
     private RedisSemaphoreOptions CreateOptions() => new()

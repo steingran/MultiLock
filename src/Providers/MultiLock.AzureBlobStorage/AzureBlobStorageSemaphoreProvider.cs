@@ -13,7 +13,22 @@ namespace MultiLock.AzureBlobStorage;
 /// Azure Blob Storage implementation of the semaphore provider.
 /// Uses a blob to store holder information with optimistic concurrency (ETags) for atomic updates.
 /// </summary>
-public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
+/// <remarks>
+/// <para>
+/// Fencing tokens come from a counter blob per semaphore (<c>{name}.fencing-token</c>) in the same
+/// container. The provider increments the counter with a conditional write (ETag), after it read
+/// the holders blob and before it writes the new holder with a conditional write. Thus a later
+/// acquisition always has a larger token. An attempt that loses the conditional write of the
+/// holders blob does not use its token, so the tokens of one semaphore have gaps.
+/// </para>
+/// <para>
+/// The counter is in its own blob because an earlier version of this library replaces the holders
+/// blob and would remove a counter in it. Do not delete the counter blob: without it the tokens
+/// start again at 1. If the blob cannot be read as a number, the provider continues to work and
+/// the token is <see langword="null"/>.
+/// </para>
+/// </remarks>
+public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphoreProvider
 {
     private readonly AzureBlobStorageSemaphoreOptions options;
     private readonly ILogger<AzureBlobStorageSemaphoreProvider> logger;
@@ -41,6 +56,20 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
 
     /// <inheritdoc />
     public async Task<bool> TryAcquireAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
         string semaphoreName,
         string holderId,
         int maxCount,
@@ -81,7 +110,8 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
                     {
                         logger.LogInformation("Renewed slot for holder {HolderId} in semaphore {SemaphoreName}",
                             holderId, semaphoreName);
-                        return true;
+                        // A renewal keeps the token of the slot.
+                        return SemaphoreAcquireResult.Success(existingHolder.FencingToken);
                     }
 
                     await DelayBeforeRetryAsync(attempt, cancellationToken); // Retry on conflict
@@ -93,7 +123,19 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
                 {
                     logger.LogDebug("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName} - full ({CurrentCount}/{MaxCount})",
                         holderId, semaphoreName, data.Holders.Count, maxCount);
-                    return false;
+                    return SemaphoreAcquireResult.NotAcquired;
+                }
+
+                // Take a new fencing token in each attempt, after the read of the holders blob and
+                // before its conditional write. A holder that acquires later has read the holders
+                // blob after this write, so it took its token after this one and its token is
+                // larger. A token from an earlier attempt must not be used again: another holder
+                // can have acquired a slot with a larger token in the meantime.
+                (bool counterAvailable, long? fencingToken) = await TryTakeNextFencingTokenAsync(semaphoreName, cancellationToken);
+                if (!counterAvailable)
+                {
+                    await DelayBeforeRetryAsync(attempt, cancellationToken); // Retry on conflict
+                    continue;
                 }
 
                 // Add new holder
@@ -102,14 +144,15 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
                     HolderId = holderId,
                     AcquiredAt = now,
                     LastHeartbeat = now,
-                    Metadata = new Dictionary<string, string>(metadata)
+                    Metadata = new Dictionary<string, string>(metadata),
+                    FencingToken = fencingToken
                 });
 
                 if (await TryWriteSemaphoreDataAsync(blobClient, data, etag, cancellationToken))
                 {
                     logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
                         holderId, semaphoreName);
-                    return true;
+                    return SemaphoreAcquireResult.Success(fencingToken);
                 }
 
                 await DelayBeforeRetryAsync(attempt, cancellationToken); // Retry on conflict
@@ -119,7 +162,7 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
             // unacquired and let the caller retry on its normal acquisition interval.
             logger.LogWarning("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName} after {MaxRetries} attempts",
                 holderId, semaphoreName, options.MaxRetryAttempts);
-            return false;
+            return SemaphoreAcquireResult.NotAcquired;
         }
         catch (OperationCanceledException)
         {
@@ -287,7 +330,7 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
             (SemaphoreData data, _) = await ReadSemaphoreDataAsync(blobClient, cancellationToken);
 
             return data.Holders
-                .Select(h => new SemaphoreHolder(h.HolderId, h.AcquiredAt, h.LastHeartbeat, h.Metadata))
+                .Select(h => new SemaphoreHolder(h.HolderId, h.AcquiredAt, h.LastHeartbeat, h.Metadata) { FencingToken = h.FencingToken })
                 .ToList();
         }
         catch (OperationCanceledException)
@@ -424,6 +467,65 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
         return blobClient;
     }
 
+    /// <summary>
+    /// Increments the fencing token counter blob of a semaphore with a conditional write.
+    /// </summary>
+    /// <returns>
+    /// <c>(true, token)</c> when the counter was incremented. <c>(true, null)</c> when the counter
+    /// blob exists but does not contain a valid number: the blob is then left as it is, because a
+    /// token that is not larger than an earlier token is worse than no token. <c>(false, null)</c>
+    /// when another writer changed the counter at the same time; the caller must try again.
+    /// </returns>
+    private async Task<(bool Available, long? Token)> TryTakeNextFencingTokenAsync(
+        string semaphoreName,
+        CancellationToken cancellationToken)
+    {
+        BlobContainerClient containerClient = blobServiceClient.GetBlobContainerClient(options.ContainerName);
+        BlobClient counterBlob = containerClient.GetBlobClient($"{semaphoreName}.fencing-token");
+
+        long lastToken = 0;
+        var conditions = new BlobRequestConditions();
+
+        try
+        {
+            Response<BlobDownloadResult> response = await counterBlob.DownloadContentAsync(cancellationToken: cancellationToken);
+            string content = response.Value.Content.ToString().Trim();
+
+            if (!long.TryParse(content, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out lastToken)
+                || lastToken == long.MaxValue)
+            {
+                logger.LogError(
+                    "The fencing token blob {BlobName} does not contain a valid number. Fencing tokens are not available until the blob is repaired",
+                    counterBlob.Name);
+                return (true, null);
+            }
+
+            conditions.IfMatch = response.Value.Details.ETag;
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            // First acquisition of this semaphore: create the counter, but only if no other
+            // writer created it in the meantime.
+            conditions.IfNoneMatch = ETag.All;
+        }
+
+        long nextToken = lastToken + 1;
+
+        try
+        {
+            await counterBlob.UploadAsync(
+                new BinaryData(Encoding.UTF8.GetBytes(nextToken.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                new BlobUploadOptions { Conditions = conditions },
+                cancellationToken);
+            return (true, nextToken);
+        }
+        catch (RequestFailedException ex) when (ex.Status is 409 or 412)
+        {
+            // Another writer changed or created the counter at the same time.
+            return (false, null);
+        }
+    }
+
     private async Task<(SemaphoreData Data, ETag ETag)> ReadSemaphoreDataAsync(
         BlobClient blobClient,
         CancellationToken cancellationToken)
@@ -477,5 +579,9 @@ public sealed class AzureBlobStorageSemaphoreProvider : ISemaphoreProvider
         public DateTimeOffset AcquiredAt { get; set; }
         public DateTimeOffset LastHeartbeat { get; set; }
         public Dictionary<string, string> Metadata { get; set; } = new();
+
+        // Null for a holder that an earlier version of this library wrote.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public long? FencingToken { get; set; }
     }
 }

@@ -9,7 +9,8 @@ namespace MultiLock.IntegrationTests;
 [Collection("Consul")]
 public class ConsulSemaphoreIntegrationTests : IAsyncLifetime
 {
-    private const string Address = "http://localhost:8500";
+    private static readonly string Address =
+        Environment.GetEnvironmentVariable("MULTILOCK_CONSUL_ADDRESS") ?? "http://localhost:8500";
     private readonly ILoggerFactory loggerFactory;
     private readonly ILogger<ConsulSemaphoreProvider> logger;
     private readonly string keyPrefix;
@@ -195,6 +196,49 @@ public class ConsulSemaphoreIntegrationTests : IAsyncLifetime
             foreach (ConsulSemaphoreProvider provider in providers)
                 await provider.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes, each with its own Consul sessions.
+        var options = CreateOptions();
+        await using var provider1 = new ConsulSemaphoreProvider(Options.Create(options), logger);
+        await using var provider2 = new ConsulSemaphoreProvider(Options.Create(options), logger);
+
+        // A new holder ID for each acquisition: Consul refuses a holder key for the lock delay
+        // after its session was destroyed. GetHoldersAsync of this provider reports no tokens.
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(
+            provider1, provider2, "fencing-semaphore", reuseHolderIds: false, holdersReportTokens: false);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenAnotherProcessUsesTheSameHolderId_ShouldNotAcquire()
+    {
+        // Arrange: two provider instances stand for two processes. The first holds a slot. The
+        // semaphore is not full, so the second process passes the count check.
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        await using var provider1 = new ConsulSemaphoreProvider(Options.Create(options), logger);
+        await using var provider2 = new ConsulSemaphoreProvider(Options.Create(options), logger);
+
+        SemaphoreAcquireResult first = await provider1.TryAcquireWithFencingTokenAsync(
+            "same-holder-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5));
+
+        // Act: the session of the first process has the lock on the holder key, so Consul refuses
+        // the acquire of the second process.
+        SemaphoreAcquireResult second = await provider2.TryAcquireWithFencingTokenAsync(
+            "same-holder-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5));
+
+        // Assert: the second process gets no slot and no token, and the first keeps its slot.
+        first.Acquired.ShouldBeTrue();
+        long token = first.FencingToken.ShouldNotBeNull();
+        second.ShouldBe(SemaphoreAcquireResult.NotAcquired);
+        (await provider1.GetCurrentCountAsync("same-holder-semaphore", TimeSpan.FromMinutes(5))).ShouldBe(1);
+
+        SemaphoreAcquireResult renewal = await provider1.TryAcquireWithFencingTokenAsync(
+            "same-holder-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5));
+        renewal.ShouldBe(SemaphoreAcquireResult.Success(token));
     }
 
     private ConsulSemaphoreOptions CreateOptions() => new()

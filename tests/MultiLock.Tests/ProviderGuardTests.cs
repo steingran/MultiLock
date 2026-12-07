@@ -110,6 +110,37 @@ public abstract class SemaphoreProviderGuardTestsBase
     }
 
     [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WithInvalidArguments_Throws()
+    {
+        // Each provider of this library supplies fencing tokens, and the method with the token
+        // validates its arguments in the same way as TryAcquireAsync.
+        using ISemaphoreProvider provider = CreateProvider();
+        IFencingTokenSemaphoreProvider fencingProvider = provider.ShouldBeAssignableTo<IFencingTokenSemaphoreProvider>()!;
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            () => fencingProvider.TryAcquireWithFencingTokenAsync(BadName, Holder, 1, Meta, Timeout));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            () => fencingProvider.TryAcquireWithFencingTokenAsync(Sem, "  ", 1, Meta, Timeout));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            () => fencingProvider.TryAcquireWithFencingTokenAsync(Sem, Holder, 0, Meta, Timeout));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            () => fencingProvider.TryAcquireWithFencingTokenAsync(Sem, Holder, 1, null!, Timeout));
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            () => fencingProvider.TryAcquireWithFencingTokenAsync(Sem, Holder, 1, Meta, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_AfterDispose_Throws()
+    {
+        ISemaphoreProvider provider = CreateProvider();
+        IFencingTokenSemaphoreProvider fencingProvider = provider.ShouldBeAssignableTo<IFencingTokenSemaphoreProvider>()!;
+        provider.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => fencingProvider.TryAcquireWithFencingTokenAsync(Sem, Holder, 1, Meta, Timeout));
+    }
+
+    [Fact]
     public async Task HealthCheckAsync_AfterDispose_ReturnsFalse()
     {
         ISemaphoreProvider provider = CreateProvider();

@@ -24,5 +24,12 @@ internal sealed class HolderFileContent
     /// Gets or sets the metadata associated with this holder.
     /// </summary>
     public Dictionary<string, string> Metadata { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the fencing token of the slot. Null in a file that an earlier version of this
+    /// library wrote, or when the token counter could not be read.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? FencingToken { get; set; }
 }
 

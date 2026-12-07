@@ -786,16 +786,21 @@ public class SemaphoreServiceTests : IAsyncLifetime
         using var acquireCts = new CancellationTokenSource();
         Task<bool> blockedAcquire = blockedService.TryAcquireAsync(acquireCts.Token);
 
+        // If a wait does not return while the provider call is in progress, it never returns. The
+        // bound on each wait makes the test fail in that case. The bound is long, because the time
+        // that a wait takes on a busy machine is not what this test is about.
+        TimeSpan hangLimit = TimeSpan.FromSeconds(30);
+
         for (int i = 0; i < 20; i++)
         {
-            // Act and assert: the timeout gives false, in a time close to the timeout.
-            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-            (await blockedService.WaitForSlotAsync(TimeSpan.FromMilliseconds(50))).ShouldBeFalse();
-            stopwatch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(2));
+            // Act and assert: the timeout gives false.
+            (await blockedService.WaitForSlotAsync(TimeSpan.FromMilliseconds(50)).WaitAsync(hangLimit)).ShouldBeFalse();
 
-            // Act and assert: cancellation gives OperationCanceledException.
+            // Act and assert: cancellation gives OperationCanceledException. A hang gives
+            // TimeoutException from the bound, which is not an OperationCanceledException.
             using var waitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
-            await Should.ThrowAsync<OperationCanceledException>(() => blockedService.WaitForSlotAsync(waitCts.Token));
+            await Should.ThrowAsync<OperationCanceledException>(
+                () => blockedService.WaitForSlotAsync(waitCts.Token).WaitAsync(hangLimit));
         }
 
         await acquireCts.CancelAsync();

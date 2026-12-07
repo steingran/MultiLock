@@ -10,13 +10,35 @@ namespace MultiLock.SqlServer;
 /// <summary>
 /// SQL Server implementation of the semaphore provider.
 /// </summary>
-public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
+/// <remarks>
+/// <para>
+/// Fencing tokens come from the identity column <c>FencingToken</c> of the holders table. SQL
+/// Server gives each inserted row a larger value and does not use a value again after a row is
+/// deleted. Acquisitions of one semaphore name are serialized by an application lock, so a later
+/// acquisition always gets a larger token. The values are shared by all semaphore names in the
+/// table, so the tokens of one semaphore have gaps.
+/// </para>
+/// <para>
+/// With <see cref="SqlServerSemaphoreOptions.AutoCreateTable"/> the provider adds the column to a
+/// table that an earlier version created. If the column is missing (the option is off, or the
+/// account is not permitted to change the table), the provider works as before and the token is
+/// <see langword="null"/>. To add the column manually, run
+/// <c>ALTER TABLE [schema].[table] ADD FencingToken BIGINT IDENTITY(1,1) NOT NULL</c>.
+/// Do not use <c>TRUNCATE TABLE</c> or <c>DBCC CHECKIDENT</c> on the table: they set the counter back.
+/// </para>
+/// </remarks>
+public sealed class SqlServerSemaphoreProvider : IFencingTokenSemaphoreProvider
 {
+    internal const string FencingTokenColumn = "FencingToken";
+
     private readonly SqlServerSemaphoreOptions options;
     private readonly ILogger<SqlServerSemaphoreProvider> logger;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private volatile bool isInitialized;
     private volatile bool isDisposed;
+
+    // True when the holders table has the FencingToken identity column. Set during initialization.
+    private volatile bool hasFencingTokenColumn;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SqlServerSemaphoreProvider"/> class.
@@ -35,6 +57,20 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
 
     /// <inheritdoc />
     public async Task<bool> TryAcquireAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
         string semaphoreName,
         string holderId,
         int maxCount,
@@ -108,9 +144,11 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                     await cleanupCommand.ExecuteNonQueryAsync(cancellationToken);
                 }
 
-                // Check if holder already exists (renewal case)
+                // Check if holder already exists (renewal case). The query returns one row with the
+                // token of the slot (NULL when the table has no token column), or no row.
+                string tokenExpression = hasFencingTokenColumn ? FencingTokenColumn : "CAST(NULL AS BIGINT)";
                 string checkExistingSql = $@"
-                    SELECT COUNT(1) FROM [{options.SchemaName}].[{options.TableName}]
+                    SELECT {tokenExpression} FROM [{options.SchemaName}].[{options.TableName}]
                     WHERE SemaphoreName = @SemaphoreName AND HolderId = @HolderId";
 
                 await using (var checkCommand = new SqlCommand(checkExistingSql, connection, transaction))
@@ -119,8 +157,16 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                     checkCommand.Parameters.AddWithValue("@SemaphoreName", semaphoreName);
                     checkCommand.Parameters.AddWithValue("@HolderId", holderId);
 
-                    int existingCount = Convert.ToInt32(await checkCommand.ExecuteScalarAsync(cancellationToken));
-                    if (existingCount > 0)
+                    bool exists;
+                    long? existingToken = null;
+                    await using (SqlDataReader existingReader = await checkCommand.ExecuteReaderAsync(cancellationToken))
+                    {
+                        exists = await existingReader.ReadAsync(cancellationToken);
+                        if (exists && !await existingReader.IsDBNullAsync(0, cancellationToken))
+                            existingToken = existingReader.GetInt64(0);
+                    }
+
+                    if (exists)
                     {
                         string renewSql = $@"
                             UPDATE [{options.SchemaName}].[{options.TableName}]
@@ -138,7 +184,8 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                         await transaction.CommitAsync(cancellationToken);
                         logger.LogInformation("Renewed slot for holder {HolderId} in semaphore {SemaphoreName}",
                             holderId, semaphoreName);
-                        return true;
+                        // A renewal keeps the token of the slot.
+                        return SemaphoreAcquireResult.Success(existingToken);
                     }
                 }
 
@@ -160,15 +207,19 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                     await transaction.RollbackAsync(cancellationToken);
                     logger.LogDebug("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName} - full ({CurrentCount}/{MaxCount})",
                         holderId, semaphoreName, currentCount, maxCount);
-                    return false;
+                    return SemaphoreAcquireResult.NotAcquired;
                 }
 
-                // Insert new holder
+                // Insert new holder. The identity column gives the new row its fencing token.
+                // SCOPE_IDENTITY() is used (not an OUTPUT clause), because OUTPUT without INTO fails
+                // on a table that has a trigger.
                 string insertSql = $@"
                     INSERT INTO [{options.SchemaName}].[{options.TableName}]
                     (SemaphoreName, HolderId, AcquiredAt, LastHeartbeat, Metadata)
-                    VALUES (@SemaphoreName, @HolderId, @Now, @Now, @Metadata)";
+                    VALUES (@SemaphoreName, @HolderId, @Now, @Now, @Metadata);
+                    SELECT {(hasFencingTokenColumn ? "CAST(SCOPE_IDENTITY() AS BIGINT)" : "CAST(NULL AS BIGINT)")};";
 
+                long? fencingToken;
                 await using (var insertCommand = new SqlCommand(insertSql, connection, transaction))
                 {
                     insertCommand.CommandTimeout = options.CommandTimeoutSeconds;
@@ -176,13 +227,14 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                     insertCommand.Parameters.AddWithValue("@HolderId", holderId);
                     insertCommand.Parameters.Add("@Now", SqlDbType.DateTimeOffset).Value = now;
                     insertCommand.Parameters.AddWithValue("@Metadata", metadataJson);
-                    await insertCommand.ExecuteNonQueryAsync(cancellationToken);
+                    object? insertedToken = await insertCommand.ExecuteScalarAsync(cancellationToken);
+                    fencingToken = insertedToken is null or DBNull ? null : Convert.ToInt64(insertedToken);
                 }
 
                 await transaction.CommitAsync(cancellationToken);
                 logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
-                return true;
+                return SemaphoreAcquireResult.Success(fencingToken);
             }
             catch
             {
@@ -344,7 +396,8 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
             await connection.OpenAsync(cancellationToken);
 
             string sql = $@"
-                SELECT HolderId, AcquiredAt, LastHeartbeat, Metadata
+                SELECT HolderId, AcquiredAt, LastHeartbeat, Metadata,
+                       {(hasFencingTokenColumn ? FencingTokenColumn : "CAST(NULL AS BIGINT)")} AS FencingToken
                 FROM [{options.SchemaName}].[{options.TableName}]
                 WHERE SemaphoreName = @SemaphoreName
                 ORDER BY AcquiredAt";
@@ -362,12 +415,14 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                 DateTimeOffset acquiredAt = reader.GetDateTimeOffset(reader.GetOrdinal("AcquiredAt"));
                 DateTimeOffset lastHeartbeat = reader.GetDateTimeOffset(reader.GetOrdinal("LastHeartbeat"));
                 string metadataJson = reader.GetString(reader.GetOrdinal("Metadata"));
+                int tokenOrdinal = reader.GetOrdinal("FencingToken");
+                long? fencingToken = reader.IsDBNull(tokenOrdinal) ? null : reader.GetInt64(tokenOrdinal);
 
                 Dictionary<string, string> metadata = string.IsNullOrEmpty(metadataJson)
                     ? new Dictionary<string, string>()
                     : JsonSerializer.Deserialize<Dictionary<string, string>>(metadataJson) ?? new Dictionary<string, string>();
 
-                holders.Add(new SemaphoreHolder(holderId, acquiredAt, lastHeartbeat, metadata));
+                holders.Add(new SemaphoreHolder(holderId, acquiredAt, lastHeartbeat, metadata) { FencingToken = fencingToken });
             }
 
             return holders;
@@ -478,6 +533,8 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
             if (options.AutoCreateTable)
                 await CreateTableIfNotExistsAsync(cancellationToken);
 
+            hasFencingTokenColumn = await EnsureFencingTokenColumnAsync(cancellationToken);
+
             isInitialized = true;
         }
         finally
@@ -505,6 +562,7 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                         AcquiredAt DATETIMEOFFSET NOT NULL,
                         LastHeartbeat DATETIMEOFFSET NOT NULL,
                         Metadata NVARCHAR(MAX) NULL,
+                        {FencingTokenColumn} BIGINT IDENTITY(1,1) NOT NULL,
                         CONSTRAINT {pkName} PRIMARY KEY (SemaphoreName, HolderId)
                     );
                 END
@@ -536,5 +594,91 @@ public sealed class SqlServerSemaphoreProvider : ISemaphoreProvider
                 options.SchemaName, options.TableName);
             throw new SemaphoreProviderException("Failed to create semaphore holders table", ex);
         }
+    }
+
+    /// <summary>
+    /// Checks whether the holders table has the fencing token column. With
+    /// <see cref="SqlServerSemaphoreOptions.AutoCreateTable"/> the column is added to a table that
+    /// an earlier version created.
+    /// </summary>
+    /// <returns>True if the column exists; false if the provider must work without tokens.</returns>
+    private async Task<bool> EnsureFencingTokenColumnAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await FencingTokenColumnExistsAsync(cancellationToken))
+                return true;
+
+            if (!options.AutoCreateTable)
+            {
+                logger.LogInformation(
+                    "Semaphore holders table [{Schema}].[{Table}] has no {Column} column. Fencing tokens are not available",
+                    options.SchemaName, options.TableName, FencingTokenColumn);
+                return false;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Do not continue with a guess: the result is kept for the lifetime of the provider.
+            // The next call runs the initialization again.
+            throw new SemaphoreProviderException("Failed to check the semaphore holders table for the fencing token column", ex);
+        }
+
+        try
+        {
+            // An identity column can be added to a table that has rows: the existing rows get
+            // values. Rows that an earlier version of this library inserts later also get a value,
+            // because its INSERT statements have an explicit column list.
+            string sql = $@"
+                IF OBJECT_ID(N'[{options.SchemaName}].[{options.TableName}]', N'U') IS NOT NULL
+                   AND COL_LENGTH(N'[{options.SchemaName}].[{options.TableName}]', N'{FencingTokenColumn}') IS NULL
+                BEGIN
+                    ALTER TABLE [{options.SchemaName}].[{options.TableName}]
+                        ADD {FencingTokenColumn} BIGINT IDENTITY(1,1) NOT NULL;
+                END";
+
+            await SqlServerTableInitializer.CreateIfNotExistsAsync(
+                options.ConnectionString,
+                options.SchemaName,
+                options.TableName,
+                sql,
+                options.CommandTimeoutSeconds,
+                cancellationToken);
+
+            return await FencingTokenColumnExistsAsync(cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // An existing store must continue to work when the account is not permitted to change
+            // the table. Without the column the provider gives no fencing token.
+            logger.LogWarning(ex,
+                "Could not add the {Column} column to [{Schema}].[{Table}]. Fencing tokens are not available",
+                FencingTokenColumn, options.SchemaName, options.TableName);
+            return false;
+        }
+    }
+
+    private async Task<bool> FencingTokenColumnExistsAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(options.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        // The column gives correct tokens only if it is an identity column.
+        string sql = $@"
+            SELECT COLUMNPROPERTY(OBJECT_ID(N'[{options.SchemaName}].[{options.TableName}]', N'U'), N'{FencingTokenColumn}', 'IsIdentity')";
+
+        await using var command = new SqlCommand(sql, connection);
+        command.CommandTimeout = options.CommandTimeoutSeconds;
+
+        object? result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is not null and not DBNull && Convert.ToInt32(result) == 1;
     }
 }

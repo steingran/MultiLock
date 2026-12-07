@@ -20,13 +20,25 @@ namespace MultiLock.Consul;
 /// transiently roll each other back and spuriously report the semaphore as full; callers retry on
 /// their normal acquisition interval. All count reads use <see cref="ConsistencyMode.Consistent"/>;
 /// correctness depends on that consistency guarantee.
+/// <para>
+/// The fencing token of a slot is the Raft index of the write that acquired the holder key (the
+/// <c>ModifyIndex</c> of the key immediately after the acquire). Consul gives each write in the
+/// datacenter a larger index, so the tokens of one semaphore have gaps. The provider reads the
+/// index one time, when it acquires the slot, and keeps it in memory: later heartbeats change the
+/// <c>ModifyIndex</c> of the key but not the token. With <c>maxCount</c> = 1 a later acquisition
+/// always has a larger token. With a larger <c>maxCount</c>, two acquisitions that overlap in time
+/// can complete in the opposite order of their tokens. <see cref="GetHoldersAsync"/> does not
+/// report tokens, because the index of the acquire is not stored in the key.
+/// </para>
 /// </remarks>
-public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposable
+public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IAsyncDisposable
 {
     private readonly ConsulSemaphoreOptions options;
     private readonly ILogger<ConsulSemaphoreProvider> logger;
     private readonly ConsulClient consulClient;
     private readonly Dictionary<string, Dictionary<string, string>> activeSessions = new();
+    // The fencing token of each session in activeSessions, by session ID. Guarded by sessionLock.
+    private readonly Dictionary<string, long> sessionFencingTokens = new();
     private readonly object sessionLock = new();
     private volatile bool isDisposed;
 
@@ -60,6 +72,20 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
 
     /// <inheritdoc />
     public async Task<bool> TryAcquireAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
         string semaphoreName,
         string holderId,
         int maxCount,
@@ -103,7 +129,8 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
                 {
                     logger.LogInformation("Renewed slot for holder {HolderId} in semaphore {SemaphoreName}",
                         holderId, semaphoreName);
-                    return true;
+                    // A renewal keeps the token of the slot.
+                    return SemaphoreAcquireResult.Success(GetFencingToken(existingSessionId));
                 }
 
                 // Renewal failed or the slot was lost: drop the stale session before re-acquiring so
@@ -129,7 +156,7 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
             {
                 logger.LogDebug("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName} - full ({CurrentCount}/{MaxCount})",
                     holderId, semaphoreName, currentCount, maxCount);
-                return false;
+                return SemaphoreAcquireResult.NotAcquired;
             }
 
             // Create a session for this holder.
@@ -165,26 +192,46 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
                 {
                     logger.LogDebug("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName}",
                         holderId, semaphoreName);
-                    return false;
+                    return SemaphoreAcquireResult.NotAcquired;
                 }
 
                 // Post-acquisition safety check: multiple callers may have passed the pre-check
                 // simultaneously. If our acquisition pushed the live count over maxCount, roll back
                 // by destroying the session, which auto-deletes the holder key (SessionBehavior.Delete).
-                int postCount = await GetCurrentCountAsync(semaphoreName, slotTimeout, cancellationToken);
-                if (postCount > maxCount)
+                // The same strongly consistent listing gives the fencing token: the ModifyIndex of
+                // our key is the Raft index of the acquire above, because no other write has changed
+                // the key since (the first heartbeat comes after this method returns).
+                var queryOptions = new QueryOptions { Consistency = ConsistencyMode.Consistent };
+                QueryResult<KVPair[]>? postList = await consulClient.KV.List(
+                    GetSemaphorePrefix(semaphoreName), queryOptions, cancellationToken);
+                KVPair[] holderKeys = postList.Response ?? [];
+
+                if (holderKeys.Length > maxCount)
                 {
                     logger.LogDebug(
                         "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - concurrent acquisition exceeded maxCount",
                         holderId, semaphoreName);
-                    return false;
+                    return SemaphoreAcquireResult.NotAcquired;
                 }
 
-                AddSession(semaphoreName, holderId, sessionId);
+                KVPair? ownKey = Array.Find(holderKeys, kv => kv.Key == holderKey && kv.Session == sessionId);
+                if (ownKey == null)
+                {
+                    // The key is gone or another session holds it: the session was invalidated
+                    // between the acquire and this check, so the slot is not held.
+                    logger.LogDebug(
+                        "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - holder key lost after acquire",
+                        holderId, semaphoreName);
+                    return SemaphoreAcquireResult.NotAcquired;
+                }
+
+                long fencingToken = checked((long)ownKey.ModifyIndex);
+
+                AddSession(semaphoreName, holderId, sessionId, fencingToken);
                 sessionRegistered = true;
                 logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
-                return true;
+                return SemaphoreAcquireResult.Success(fencingToken);
             }
             finally
             {
@@ -435,6 +482,7 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
             foreach (Dictionary<string, string> holderSessions in activeSessions.Values)
                 sessionsToDestroy.AddRange(holderSessions.Values);
             activeSessions.Clear();
+            sessionFencingTokens.Clear();
         }
 
         foreach (string sessionId in sessionsToDestroy)
@@ -556,10 +604,19 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
         }
     }
 
-    private void AddSession(string semaphoreName, string holderId, string sessionId)
+    private long? GetFencingToken(string sessionId)
     {
         lock (sessionLock)
         {
+            return sessionFencingTokens.TryGetValue(sessionId, out long token) ? token : null;
+        }
+    }
+
+    private void AddSession(string semaphoreName, string holderId, string sessionId, long fencingToken)
+    {
+        lock (sessionLock)
+        {
+            sessionFencingTokens[sessionId] = fencingToken;
             if (!activeSessions.TryGetValue(semaphoreName, out Dictionary<string, string>? holderSessions))
             {
                 holderSessions = new Dictionary<string, string>();
@@ -577,6 +634,7 @@ public sealed class ConsulSemaphoreProvider : ISemaphoreProvider, IAsyncDisposab
                 return null;
             if (!holderSessions.Remove(holderId, out string? sessionId))
                 return null;
+            sessionFencingTokens.Remove(sessionId);
             if (holderSessions.Count == 0)
                 activeSessions.Remove(semaphoreName);
             return sessionId;

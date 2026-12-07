@@ -80,6 +80,9 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     public bool IsHolding => currentStatus.IsHolding;
 
     /// <inheritdoc />
+    public long? FencingToken => currentStatus.FencingToken;
+
+    /// <inheritdoc />
     public string HolderId { get; }
 
     /// <inheritdoc />
@@ -168,22 +171,27 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         ThrowIfDisposed();
 
-        (bool acquired, _) = await TryAcquireForCallerAsync(cancellationToken);
+        (bool acquired, _, _) = await TryAcquireForCallerAsync(cancellationToken);
         return acquired;
     }
 
     /// <summary>
     /// Acquires the slot for one caller. With AutoStart = false the result includes the claim that
     /// identifies this caller as the owner of the slot. With AutoStart = true the slot belongs to
-    /// the service and the claim is null.
+    /// the service and the claim is null. The fencing token is read while stateLock is held, so it
+    /// is the token of the slot that this call acquired or took over.
     /// </summary>
-    private async Task<(bool Acquired, object? Claim)> TryAcquireForCallerAsync(CancellationToken cancellationToken)
+    private async Task<(bool Acquired, object? Claim, long? FencingToken)> TryAcquireForCallerAsync(CancellationToken cancellationToken)
     {
         await stateLock.WaitAsync(cancellationToken);
         try
         {
             if (options.AutoStart)
-                return (await TryAcquireInternalAsync(null, cancellationToken), null);
+            {
+                return await TryAcquireInternalAsync(null, cancellationToken)
+                    ? (true, null, currentStatus.FencingToken)
+                    : (false, null, null);
+            }
 
             var claim = new object();
 
@@ -191,21 +199,23 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             {
                 // Another caller in this process owns the slot.
                 if (slotClaim != null)
-                    return (false, null);
+                    return (false, null, null);
 
                 // The slot is held but no caller owns it (a background acquisition for a waiter that
                 // has left). Take it without a provider call; the heartbeat keeps it.
                 if (currentStatus.IsHolding)
                 {
                     slotClaim = claim;
-                    return (true, claim);
+                    return (true, claim, currentStatus.FencingToken);
                 }
             }
 
             // The slot is not held, so no waiter can claim it before the Holding status is
             // published, and that status is published together with this claim.
+            // Each status change occurs while stateLock is held, so the status still is the one that
+            // this acquisition published.
             bool acquired = await TryAcquireInternalAsync(claim, cancellationToken);
-            return acquired ? (true, claim) : (false, null);
+            return acquired ? (true, claim, currentStatus.FencingToken) : (false, null, null);
         }
         finally
         {
@@ -269,7 +279,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         ThrowIfDisposed();
 
-        (bool acquired, object? claim) = await TryAcquireForCallerAsync(cancellationToken);
+        (bool acquired, object? claim, long? fencingToken) = await TryAcquireForCallerAsync(cancellationToken);
         if (!acquired)
             return null;
 
@@ -281,6 +291,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             HolderId,
             DateTimeOffset.UtcNow,
             options.Metadata,
+            fencingToken,
             () => new ValueTask(ReleaseCoreAsync(claim, CancellationToken.None)),
             logger);
     }
@@ -651,19 +662,32 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         return await ExecuteWithRetryAsync(
             async ct =>
             {
-                bool acquired = await provider.TryAcquireAsync(
-                    options.SemaphoreName,
-                    HolderId,
-                    options.MaxCount,
-                    options.Metadata,
-                    options.HeartbeatTimeout,
-                    ct);
+                // A provider that supplies fencing tokens returns the token of the slot. A re-acquire
+                // after a transient failure is a renewal and returns the same token. Other providers
+                // give no token.
+                SemaphoreAcquireResult result = provider is IFencingTokenSemaphoreProvider fencingProvider
+                    ? await fencingProvider.TryAcquireWithFencingTokenAsync(
+                        options.SemaphoreName,
+                        HolderId,
+                        options.MaxCount,
+                        options.Metadata,
+                        options.HeartbeatTimeout,
+                        ct)
+                    : new SemaphoreAcquireResult(
+                        await provider.TryAcquireAsync(
+                            options.SemaphoreName,
+                            HolderId,
+                            options.MaxCount,
+                            options.Metadata,
+                            options.HeartbeatTimeout,
+                            ct),
+                        null);
 
                 int currentCount = await provider.GetCurrentCountAsync(options.SemaphoreName, options.HeartbeatTimeout, ct);
 
-                if (acquired)
+                if (result.Acquired)
                 {
-                    UpdateStatus(SemaphoreStatus.Holding(currentCount, options.MaxCount), claim);
+                    UpdateStatus(SemaphoreStatus.Holding(currentCount, options.MaxCount, result.FencingToken), claim);
 
                     await DisposeAcquisitionTimerAsync();
                     StartHeartbeatTimer();
