@@ -22,7 +22,7 @@ namespace MultiLock.Redis;
 /// increment, or a <c>FLUSHDB</c>), tokens start again from a smaller value. Do not delete the key.
 /// </para>
 /// </remarks>
-public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
+public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAsyncDisposable
 {
     private readonly RedisSemaphoreOptions options;
     private readonly ILogger<RedisSemaphoreProvider> logger;
@@ -43,7 +43,9 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         this.options.Validate();
 
-        connection = new RedisConnection(this.options.ConnectionString);
+        connection = new RedisConnection(
+            this.options.ConnectionString,
+            ex => this.logger.LogWarning(ex, "Error closing the Redis connection"));
     }
 
     /// <inheritdoc />
@@ -401,13 +403,26 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Starts the close of the Redis connection and returns without waiting for it, so that the
+    /// calling thread is not held. Use <see cref="DisposeAsync"/> to wait until the connection is closed.
+    /// </summary>
     public void Dispose()
     {
         if (isDisposed) return;
         isDisposed = true;
 
         connection.Dispose();
+    }
+
+    /// <summary>
+    /// Closes the Redis connection and waits until it is closed.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        isDisposed = true;
+
+        await connection.DisposeAsync().ConfigureAwait(false);
     }
 
     private void ThrowIfDisposed()
