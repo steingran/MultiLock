@@ -15,7 +15,6 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="MultiLock.Tests" />
-        <InternalsVisibleTo Include="DynamicProxyGenAssembly2" />
     </ItemGroup>
 
     <ItemGroup>
