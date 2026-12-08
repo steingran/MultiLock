@@ -14,7 +14,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 {
     private readonly RedisLeaderElectionOptions options;
     private readonly ILogger<RedisLeaderElectionProvider> logger;
-    private readonly Lazy<ConnectionMultiplexer> connectionMultiplexer;
+    private readonly RedisConnection connection;
     private volatile bool isDisposed;
 
     /// <summary>
@@ -31,8 +31,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         this.options.Validate();
 
-        connectionMultiplexer = new Lazy<ConnectionMultiplexer>(() =>
-            ConnectionMultiplexer.Connect(this.options.ConnectionString));
+        connection = new RedisConnection(this.options.ConnectionString);
     }
 
     /// <inheritdoc />
@@ -51,7 +50,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
             DateTimeOffset now = DateTimeOffset.UtcNow;
 
@@ -101,7 +100,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
 
             // Use Lua script to atomically check and delete only if we are the current leader
@@ -150,7 +149,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
 
             // Use Lua script to atomically check, update, and extend TTL only if we are the current leader
@@ -209,7 +208,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
 
             RedisValue value = await database.StringGetAsync(key);
@@ -262,7 +261,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             await database.PingAsync();
             return true;
         }
@@ -279,8 +278,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
         if (isDisposed) return;
         isDisposed = true;
 
-        if (connectionMultiplexer.IsValueCreated)
-            connectionMultiplexer.Value.Dispose();
+        connection.Dispose();
     }
 
     private void ThrowIfDisposed()
@@ -291,9 +289,9 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
         }
     }
 
-    private IDatabase GetDatabase()
+    private ValueTask<IDatabase> GetDatabaseAsync()
     {
-        return connectionMultiplexer.Value.GetDatabase(options.Database);
+        return connection.GetDatabaseAsync(options.Database);
     }
 
     private string GetLeaderKey(string electionGroup)
