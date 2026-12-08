@@ -26,7 +26,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 {
     private readonly RedisSemaphoreOptions options;
     private readonly ILogger<RedisSemaphoreProvider> logger;
-    private readonly Lazy<ConnectionMultiplexer> connectionMultiplexer;
+    private readonly RedisConnection connection;
     private volatile bool isDisposed;
 
     /// <summary>
@@ -43,8 +43,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         this.options.Validate();
 
-        connectionMultiplexer = new Lazy<ConnectionMultiplexer>(() =>
-            ConnectionMultiplexer.Connect(this.options.ConnectionString));
+        connection = new RedisConnection(this.options.ConnectionString);
     }
 
     /// <inheritdoc />
@@ -79,7 +78,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
             string fencingKey = GetFencingKey(semaphoreName);
@@ -188,7 +187,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
 
@@ -225,7 +224,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
             double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -281,7 +280,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
 
             // Only count members whose score (last heartbeat as Unix milliseconds) is within the slot timeout.
@@ -306,7 +305,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
 
@@ -369,7 +368,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
 
             double? score = await database.SortedSetScoreAsync(holdersKey, holderId);
@@ -391,7 +390,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             await database.PingAsync();
             return true;
         }
@@ -408,8 +407,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
         if (isDisposed) return;
         isDisposed = true;
 
-        if (connectionMultiplexer.IsValueCreated)
-            connectionMultiplexer.Value.Dispose();
+        connection.Dispose();
     }
 
     private void ThrowIfDisposed()
@@ -418,9 +416,9 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider
         throw new ObjectDisposedException(nameof(RedisSemaphoreProvider));
     }
 
-    private IDatabase GetDatabase()
+    private ValueTask<IDatabase> GetDatabaseAsync()
     {
-        return connectionMultiplexer.Value.GetDatabase(options.Database);
+        return connection.GetDatabaseAsync(options.Database);
     }
 
     // The "{prefix:name}" hash tag forces both of a semaphore's keys into the same Redis Cluster
