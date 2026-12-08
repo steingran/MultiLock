@@ -221,6 +221,20 @@ public class RedisConnectionTests
     }
 
     [Fact]
+    public async Task DisposeAsync_WhenTheCloseFailsAndThereIsNoErrorHandler_ShouldNotThrow()
+    {
+        // Arrange
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(ValueTask.FromException(new InvalidOperationException("The close failed")));
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object));
+        await connection.GetDatabaseAsync(Database);
+
+        // Act & Assert
+        await connection.DisposeAsync();
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
     public async Task DisposeAsync_WhenTheErrorHandlerThrows_ShouldNotThrow()
     {
         // Arrange
