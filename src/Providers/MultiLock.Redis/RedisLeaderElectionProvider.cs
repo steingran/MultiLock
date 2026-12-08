@@ -10,7 +10,7 @@ namespace MultiLock.Redis;
 /// Redis implementation of the leader election provider.
 /// Uses Redis SET with EX and NX options for atomic leader election.
 /// </summary>
-public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
+public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyncDisposable
 {
     private readonly RedisLeaderElectionOptions options;
     private readonly ILogger<RedisLeaderElectionProvider> logger;
@@ -31,7 +31,9 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         this.options.Validate();
 
-        connection = new RedisConnection(this.options.ConnectionString);
+        connection = new RedisConnection(
+            this.options.ConnectionString,
+            ex => this.logger.LogWarning(ex, "Error closing the Redis connection"));
     }
 
     /// <inheritdoc />
@@ -272,13 +274,26 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Starts the close of the Redis connection and returns without waiting for it, so that the
+    /// calling thread is not held. Use <see cref="DisposeAsync"/> to wait until the connection is closed.
+    /// </summary>
     public void Dispose()
     {
         if (isDisposed) return;
         isDisposed = true;
 
         connection.Dispose();
+    }
+
+    /// <summary>
+    /// Closes the Redis connection and waits until it is closed.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        isDisposed = true;
+
+        await connection.DisposeAsync().ConfigureAwait(false);
     }
 
     private void ThrowIfDisposed()

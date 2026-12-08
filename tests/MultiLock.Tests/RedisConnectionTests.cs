@@ -103,7 +103,7 @@ public class RedisConnectionTests
     }
 
     [Fact]
-    public async Task Dispose_AfterTheConnect_ShouldCloseTheConnection()
+    public async Task Dispose_AfterTheConnect_ShouldCloseTheConnectionOnce()
     {
         // Arrange
         var multiplexer = new Mock<IConnectionMultiplexer>();
@@ -113,10 +113,141 @@ public class RedisConnectionTests
         // Act
         connection.Dispose();
         connection.Dispose();
+        await connection.DisposeAsync();
+
+        // Assert - the close is asynchronous: the blocking Dispose of the multiplexer is not used
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Once);
+        multiplexer.Verify(m => m.Dispose(), Times.Never);
+        await Should.ThrowAsync<ObjectDisposedException>(async () => await connection.GetDatabaseAsync(Database));
+    }
+
+    [Fact]
+    public async Task Dispose_WhileTheCloseIsInProgress_ShouldReturnWithoutWaiting()
+    {
+        // Arrange - the close does not complete until the test lets it
+        var pendingClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(new ValueTask(pendingClose.Task));
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object));
+        await connection.GetDatabaseAsync(Database);
+
+        // Act - if Dispose waited for the close, this call would never return
+        Task dispose = Task.Run(connection.Dispose);
+        await dispose.WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert
-        multiplexer.Verify(m => m.Dispose(), Times.Once);
-        await Should.ThrowAsync<ObjectDisposedException>(async () => await connection.GetDatabaseAsync(Database));
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Once);
+        pendingClose.SetResult();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileTheCloseIsInProgress_ShouldWaitForIt()
+    {
+        // Arrange
+        var pendingClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(new ValueTask(pendingClose.Task));
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object));
+        await connection.GetDatabaseAsync(Database);
+
+        // Act
+        Task dispose = connection.DisposeAsync().AsTask();
+        bool completedBeforeClose = dispose.IsCompleted;
+        pendingClose.SetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        completedBeforeClose.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_AfterDispose_ShouldWaitForTheSameClose()
+    {
+        // Arrange
+        var pendingClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(new ValueTask(pendingClose.Task));
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object));
+        await connection.GetDatabaseAsync(Database);
+        connection.Dispose();
+
+        // Act
+        Task dispose = connection.DisposeAsync().AsTask();
+        bool completedBeforeClose = dispose.IsCompleted;
+        pendingClose.SetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert
+        completedBeforeClose.ShouldBeFalse();
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task Dispose_WhenTheCloseFails_ShouldReportTheErrorAndNotThrow()
+    {
+        // Arrange - the close fails after Dispose has returned
+        var pendingClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(new ValueTask(pendingClose.Task));
+        var reported = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object), reported.SetResult);
+        await connection.GetDatabaseAsync(Database);
+
+        // Act
+        connection.Dispose();
+        pendingClose.SetException(new InvalidOperationException("The close failed"));
+
+        // Assert - nobody waits for the close, so the error must go to the handler and not be lost
+        Exception error = await reported.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        error.ShouldBeOfType<InvalidOperationException>().Message.ShouldBe("The close failed");
+        await connection.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenTheCloseFailsAtOnce_ShouldReportTheErrorAndNotThrow()
+    {
+        // Arrange
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Throws(new InvalidOperationException("The close failed"));
+        Exception? reported = null;
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object), ex => reported = ex);
+        await connection.GetDatabaseAsync(Database);
+
+        // Act
+        await connection.DisposeAsync();
+
+        // Assert
+        reported.ShouldBeOfType<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenTheCloseFailsAndThereIsNoErrorHandler_ShouldNotThrow()
+    {
+        // Arrange
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(ValueTask.FromException(new InvalidOperationException("The close failed")));
+        var connection = new RedisConnection(() => Task.FromResult(multiplexer.Object));
+        await connection.GetDatabaseAsync(Database);
+
+        // Act & Assert
+        await connection.DisposeAsync();
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenTheErrorHandlerThrows_ShouldNotThrow()
+    {
+        // Arrange
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.DisposeAsync()).Returns(ValueTask.FromException(new InvalidOperationException("The close failed")));
+        var connection = new RedisConnection(
+            () => Task.FromResult(multiplexer.Object),
+            _ => throw new InvalidOperationException("The handler failed"));
+        await connection.GetDatabaseAsync(Database);
+
+        // Act & Assert
+        await connection.DisposeAsync();
+        connection.Dispose();
     }
 
     [Fact]
@@ -124,24 +255,42 @@ public class RedisConnectionTests
     {
         // Arrange
         var multiplexer = new Mock<IConnectionMultiplexer>();
-        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        multiplexer.Setup(m => m.Dispose()).Callback(() => closed.SetResult());
         var pendingConnect = new TaskCompletionSource<IConnectionMultiplexer>(TaskCreationOptions.RunContinuationsAsynchronously);
         var connection = new RedisConnection(() => pendingConnect.Task);
         ValueTask<IDatabase> call = connection.GetDatabaseAsync(Database);
 
         // Act
         connection.Dispose();
-        closed.Task.IsCompleted.ShouldBeFalse();
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Never);
         pendingConnect.SetResult(multiplexer.Object);
+        await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert
-        await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        multiplexer.Verify(m => m.DisposeAsync(), Times.Once);
         await call.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]
-    public void Dispose_WithoutAConnect_ShouldNotConnect()
+    public async Task Dispose_WhenTheConnectInProgressFails_ShouldNotThrowAndNotReportAnError()
+    {
+        // Arrange
+        var pendingConnect = new TaskCompletionSource<IConnectionMultiplexer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Exception? reported = null;
+        var connection = new RedisConnection(() => pendingConnect.Task, ex => reported = ex);
+        ValueTask<IDatabase> call = connection.GetDatabaseAsync(Database);
+
+        // Act
+        connection.Dispose();
+        pendingConnect.SetException(new InvalidOperationException("Redis is not available"));
+        await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Assert - the caller of GetDatabaseAsync gets the connect error; the close has nothing to report
+        await Should.ThrowAsync<InvalidOperationException>(async () => await call);
+        reported.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Dispose_WithoutAConnect_ShouldNotConnect()
     {
         // Arrange
         int connectCount = 0;
@@ -153,6 +302,7 @@ public class RedisConnectionTests
 
         // Act
         connection.Dispose();
+        await connection.DisposeAsync();
 
         // Assert
         connectCount.ShouldBe(0);
