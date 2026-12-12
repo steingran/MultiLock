@@ -52,8 +52,6 @@ public sealed class ZooKeeperLeaderElectionConformanceTests(ZooKeeperBackend bac
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
         ["LE-06"] = new("A second TryAcquireLeadershipAsync by the leader reuses its election node, so LeadershipAcquiredAt keeps the time the node was created (issue #220)."),
-        ["LE-15"] = new("TryAcquireLeadershipAsync sorts the election nodes by their full name (participant ID, then sequence) instead of by sequence number, so a participant whose ID sorts first becomes leader while another participant leads (issue #219).", Strict: false),
-        ["LE-16"] = new("Same cause as LE-15: two participants can be leader at the same time (issue #219).", Strict: false),
         ["LE-18"] = new(ZooKeeperBackend.NoConnectionLossRetry + " (issue #231)", Strict: false),
     };
 
