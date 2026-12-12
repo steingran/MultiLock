@@ -115,30 +115,48 @@ public static class LeadershipAsyncEnumerableExtensions
     }
 
     /// <summary>
-    /// Returns distinct consecutive elements by using the default equality comparer to compare values.
+    /// Drops events whose current status is the same as the current status of the last emitted event.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Two statuses are the same when they have the same <see cref="LeadershipStatus.IsLeader"/> value and the same
+    /// <see cref="LeaderInfo.LeaderId"/> for <see cref="LeadershipStatus.CurrentLeader"/> (compared ordinally).
+    /// A status with no known leader is the same as another status with no known leader.
+    /// Timestamps, such as heartbeat and election attempt times, and leader metadata are not compared.
+    /// </para>
+    /// <para>
+    /// The first event is always emitted. Each later event is compared with the last emitted event, so the
+    /// filters before this operator decide which events are consecutive.
+    /// </para>
+    /// </remarks>
     /// <param name="source">The source async enumerable.</param>
     /// <param name="cancellationToken">A token to cancel the enumeration.</param>
-    /// <returns>An async enumerable that contains distinct consecutive elements from the source sequence.</returns>
+    /// <returns>An async enumerable that contains the events whose status differs from the status of the previous emitted event.</returns>
     public static async IAsyncEnumerable<LeadershipChangedEventArgs> DistinctUntilChanged(
         this IAsyncEnumerable<LeadershipChangedEventArgs> source,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
 
-        LeadershipChangedEventArgs? previous = null;
-        bool isFirst = true;
+        LeadershipStatus? previous = null;
 
         await foreach (LeadershipChangedEventArgs item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            if (isFirst || !item.CurrentStatus.Equals(previous!.CurrentStatus))
+            if (previous is null || !IsSameStatus(item.CurrentStatus, previous))
             {
                 yield return item;
-                previous = item;
-                isFirst = false;
+                previous = item.CurrentStatus;
             }
         }
     }
+
+    /// <summary>
+    /// Compares the parts of two statuses that <see cref="DistinctUntilChanged"/> treats as significant:
+    /// whether this instance is the leader, and which participant is the leader.
+    /// </summary>
+    private static bool IsSameStatus(LeadershipStatus x, LeadershipStatus y) =>
+        x.IsLeader == y.IsLeader
+        && string.Equals(x.CurrentLeader?.LeaderId, y.CurrentLeader?.LeaderId, StringComparison.Ordinal);
 
     /// <summary>
     /// Performs an action on each element of the async enumerable sequence.
