@@ -17,6 +17,7 @@
   <Folder Name="/src/" />
   <Folder Name="/src/Providers/" />
   <Folder Name="/Tests/">
+    <Project Path="tests\MultiLock.ConformanceTests\MultiLock.ConformanceTests.csproj" Type="C#" />
     <Project Path="tests\MultiLock.IntegrationTests\MultiLock.IntegrationTests.csproj" Type="C#" />
     <Project Path="tests\MultiLock.Tests\MultiLock.Tests.csproj" Type="C#" />
   </Folder>
