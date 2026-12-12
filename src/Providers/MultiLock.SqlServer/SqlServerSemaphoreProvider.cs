@@ -26,6 +26,11 @@ namespace MultiLock.SqlServer;
 /// <c>ALTER TABLE [schema].[table] ADD FencingToken BIGINT IDENTITY(1,1) NOT NULL</c>.
 /// Do not use <c>TRUNCATE TABLE</c> or <c>DBCC CHECKIDENT</c> on the table: they set the counter back.
 /// </para>
+/// <para>
+/// Lease times come from the database clock (<c>SYSUTCDATETIME()</c>), not from the clock of this process, so that
+/// participants on machines whose clocks differ agree on when a lease expires. For this reason the
+/// provider takes no <see cref="TimeProvider"/>.
+/// </para>
 /// </remarks>
 public sealed class SqlServerSemaphoreProvider : IFencingTokenSemaphoreProvider
 {

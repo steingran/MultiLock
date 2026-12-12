@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -12,7 +13,7 @@ namespace MultiLock;
 /// <remarks>
 /// <para>
 /// This service implements both <see cref="IDisposable"/> and <see cref="IAsyncDisposable"/> for proper resource cleanup.
-/// When disposing, the service waits for in-progress operations (timer callbacks, <see cref="StopAsync"/>,
+/// When disposing, the service waits for in-progress operations (heartbeats, election attempts, <see cref="StopAsync"/>,
 /// <see cref="StartAsync"/>, <see cref="TryAcquireLeadershipAsync"/>, <see cref="ReleaseLeadershipAsync"/> and <see cref="StepDownAsync"/>)
 /// to complete before releasing resources, preventing race conditions and ObjectDisposedException errors.
 /// </para>
@@ -42,6 +43,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     private readonly ILeaderElectionProvider provider;
     private readonly LeaderElectionOptions options;
     private readonly ILogger<LeaderElectionService> logger;
+    private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim stateLock = new(1, 1);
     private readonly CancellationTokenSource cancellationTokenSource = new();
     private readonly Channel<LeadershipChangedEventArgs> broadcastChannel;
@@ -49,14 +51,15 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     private readonly object subscriberLock = new();
 
     private LeadershipStatus currentStatus = LeadershipStatus.NoLeader();
-    private Timer? heartbeatTimer;
-    private Timer? electionTimer;
+    // Sends heartbeats while this instance is the leader, and tries to acquire leadership while it is not
+    // and participates in the election. See LeaseTickAsync.
+    private readonly LeaseLoop leaseLoop;
     private readonly Task broadcastTask;
     // 0 = not disposed, 1 = disposed. Set once with Interlocked so that only one caller runs the disposal body.
     private int disposeState;
-    // Number of in-progress operations that use stateLock or other disposable resources.
-    // DisposeAsync waits for this to reach zero before it disposes those resources.
-    private int activeOperations;
+    // The public operations in progress that use stateLock or other disposable resources.
+    // DisposeAsync waits for them before it disposes those resources.
+    private readonly OperationTracker operations = new();
     // True while this instance takes part in the election: it then retries acquisition on the election
     // interval, also after leadership is lost or released. Set by StartAsync when AutoStart is true and
     // cleared by StopAsync and StepDownAsync. Read and written only while stateLock is held.
@@ -68,14 +71,36 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     /// <param name="provider">The leader election provider.</param>
     /// <param name="options">The leader election options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The service uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public LeaderElectionService(
         ILeaderElectionProvider provider,
         IOptions<LeaderElectionOptions> options,
         ILogger<LeaderElectionService> logger)
+        : this(provider, options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="LeaderElectionService"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="provider">The leader election provider.</param>
+    /// <param name="options">The leader election options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for heartbeats, election attempts and timestamps. Give the provider the same clock, so that
+    /// the service and the provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public LeaderElectionService(
+        ILeaderElectionProvider provider,
+        IOptions<LeaderElectionOptions> options,
+        ILogger<LeaderElectionService> logger,
+        TimeProvider timeProvider)
     {
         this.provider = provider ?? throw new ArgumentNullException(nameof(provider));
         this.options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -98,6 +123,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             SingleReader = true   // Single reader in broadcast loop
         };
         broadcastChannel = Channel.CreateUnbounded<LeadershipChangedEventArgs>(channelOptions);
+
+        leaseLoop = new LeaseLoop(this.timeProvider, LeaseTickAsync, this.logger, cancellationTokenSource.Token);
 
         // Start the broadcast task and store reference for graceful shutdown
         broadcastTask = Task.Run(BroadcastEventsAsync);
@@ -122,7 +149,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     public string ParticipantId { get; }
 
     /// <summary>
-    /// Not used. The election is driven by <see cref="StartAsync"/> and the service's timers.
+    /// Not used. The election is driven by <see cref="StartAsync"/> and the service's heartbeats and election attempts.
     /// </summary>
     /// <param name="stoppingToken">A token that is triggered when the service should stop.</param>
     /// <returns>A completed task.</returns>
@@ -159,7 +186,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
                 participating = true;
 
-                if (heartbeatTimer != null || electionTimer != null)
+                if (leaseLoop.IsRunning)
                 {
                     return; // Already started
                 }
@@ -228,9 +255,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 // Now cancel the token source to stop any remaining background tasks
                 await cancellationTokenSource.CancelAsync();
 
-                // Stop timers
-                await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-                await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
+                // Stop heartbeats and election attempts
+                await leaseLoop.StopAsync().ConfigureAwait(false);
             }
             finally
             {
@@ -309,7 +335,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 LeadershipAcquisitionResult result = await TryAcquireLeadershipOnDemandAsync(cancellationToken);
 
                 // The shared core path reports every exception as Failed, so that the bool method and the
-                // timer keep swallowing errors. This method surfaces cancellation by the caller instead.
+                // lease loop keep swallowing errors. This method surfaces cancellation by the caller instead.
                 if (result.Status == LeadershipAcquisitionStatus.Failed)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -354,12 +380,8 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                 await provider.ReleaseLeadershipAsync(options.ElectionGroup, ParticipantId, cancellationToken);
                 await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationToken);
 
-                // Stop heartbeat timer
-                await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-
-                // Restart election timer
-                if (participating)
-                    StartElectionTimer();
+                // Stop the heartbeats. Election attempts start again if this instance participates.
+                await RestartLeaseLoopAsync().ConfigureAwait(false);
             }
             finally
             {
@@ -385,7 +407,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
             await stateLock.WaitAsync(cancellationToken);
             try
             {
-                // Clear this first, so that a later loss or release does not restart the election timer
+                // Clear this first, so that a later loss or release does not start election attempts again
                 participating = false;
 
                 if (currentStatus.IsLeader)
@@ -394,8 +416,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
                     await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationToken);
                 }
 
-                await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-                await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
+                await leaseLoop.StopAsync().ConfigureAwait(false);
 
                 logger.LogInformation("Participant {ParticipantId} stepped down from the election", ParticipantId);
             }
@@ -508,48 +529,38 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
     /// <summary>
     /// Asynchronously releases all resources used by the <see cref="LeaderElectionService"/>.
-    /// This method waits for in-progress operations (including timer callbacks and <see cref="StopAsync"/>)
+    /// This method waits for in-progress operations (including heartbeats, election attempts and <see cref="StopAsync"/>)
     /// to complete before disposing resources.
     /// </summary>
     /// <returns>A ValueTask representing the asynchronous disposal operation.</returns>
     public async ValueTask DisposeAsync()
     {
-        // Set disposal flag first to prevent new operations. Only the first caller continues.
-        // Interlocked.Exchange is a full fence, so the reads of activeOperations below cannot move
-        // before this write. Together with TryEnterOperation this guarantees that every operation
-        // either sees the flag and backs out, or is counted and waited for.
+        // Set disposal flag first so that only the first caller continues.
         if (Interlocked.Exchange(ref disposeState, 1) != 0)
             return;
+
+        // Close the tracker so that no new operation enters. The task completes when the operations in
+        // progress (StopAsync and the public methods that take stateLock) have exited.
+        Task operationsDrained = operations.CloseAndWaitAsync();
 
         // Cancel the token source to signal shutdown
         await cancellationTokenSource.CancelAsync();
 
-        // Dispose timers to prevent new callbacks from starting
-        // Note: Timer.Dispose() does not wait for callbacks to complete
-        await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-        await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
+        // Stop the lease loop for good: an operation that is still in progress cannot start it again.
+        Task loopStopped = leaseLoop.DisposeAsync().AsTask();
 
-        // Wait for in-progress operations (timer callbacks, StopAsync and the public methods
-        // that take stateLock) to complete. Use a timeout to prevent indefinite waiting.
-        var waitStart = DateTime.UtcNow;
+        // The wait is a guard against work that hangs, so it uses real time: a fake clock that nobody
+        // moves on must not block disposal.
         TimeSpan maxWait = DisposeWaitTimeout;
-
-        while (Volatile.Read(ref activeOperations) > 0 && DateTime.UtcNow - waitStart < maxWait)
+        try
         {
-            await Task.Delay(10).ConfigureAwait(false);
+            await Task.WhenAll(loopStopped, operationsDrained).WaitAsync(maxWait, TimeProvider.System).ConfigureAwait(false);
         }
-
-        int remainingOperations = Volatile.Read(ref activeOperations);
-        if (remainingOperations > 0)
+        catch (TimeoutException)
         {
             logger.LogWarning("Disposing LeaderElectionService with {ActiveOperations} active operations still running after {MaxWait}s timeout",
-                remainingOperations, maxWait.TotalSeconds);
+                operations.Active, maxWait.TotalSeconds);
         }
-
-        // An operation we waited for may have started a new timer (for example ReleaseLeadershipAsync
-        // restarts the election timer). No new operation can enter now, so dispose any such timer.
-        await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-        await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
 
         // Now safe to dispose the lock and other resources
         stateLock.Dispose();
@@ -594,62 +605,52 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     }
 
     /// <summary>
+    /// The loop that sends heartbeats and makes election attempts. Internal so that tests can drive it with a fake clock.
+    /// </summary>
+    internal LeaseLoop LeaseLoop => leaseLoop;
+
+    /// <summary>
     /// Registers an in-progress operation so that <see cref="DisposeAsync"/> waits for it
     /// before it disposes <see cref="stateLock"/> and other resources.
     /// </summary>
     /// <returns><c>true</c> if the operation may continue; <c>false</c> if the service is disposed.</returns>
-    /// <remarks>
-    /// The counter is incremented before the disposed flag is checked. Interlocked.Increment is a full fence,
-    /// so either this method sees the flag set by <see cref="DisposeAsync"/>, or <see cref="DisposeAsync"/>
-    /// sees the incremented counter and waits. Every successful call must be paired with <see cref="ExitOperation"/>.
-    /// </remarks>
-    private bool TryEnterOperation()
-    {
-        Interlocked.Increment(ref activeOperations);
-        if (IsDisposed)
-        {
-            Interlocked.Decrement(ref activeOperations);
-            return false;
-        }
-
-        return true;
-    }
+    /// <remarks>Every successful call must be paired with <see cref="ExitOperation"/>.</remarks>
+    private bool TryEnterOperation() => operations.TryEnter();
 
     private void EnterOperationOrThrow()
     {
         ObjectDisposedException.ThrowIf(!TryEnterOperation(), this);
     }
 
-    private void ExitOperation()
+    private void ExitOperation() => operations.Exit();
+
+    /// <summary>
+    /// The delay until the next tick of the lease loop, derived from the state of this instance: the heartbeat
+    /// interval while it is the leader, the election interval while it participates in the election, and
+    /// <see langword="null"/> (no more ticks) otherwise. Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private TimeSpan? NextTickDelay()
     {
-        Interlocked.Decrement(ref activeOperations);
+        if (currentStatus.IsLeader)
+            return options.HeartbeatInterval;
+
+        return participating ? options.ElectionInterval : null;
     }
 
     /// <summary>
-    /// Atomically takes the timer out of the field and disposes it, so that concurrent callers
-    /// (for example <see cref="StopAsync"/> and <see cref="DisposeAsync"/>) never dispose a timer
-    /// that another caller has already set to null.
+    /// Starts the lease loop again with the delay that the current state asks for, or stops it when the state
+    /// asks for no ticks. Must be called while holding <see cref="stateLock"/>, and never from the tick itself.
     /// </summary>
-    private static ValueTask DisposeTimerAsync(ref Timer? timer)
-    {
-        Timer? toDispose = Interlocked.Exchange(ref timer, null);
-        return toDispose?.DisposeAsync() ?? ValueTask.CompletedTask;
-    }
+    private Task RestartLeaseLoopAsync() =>
+        NextTickDelay() is { } delay ? leaseLoop.RestartAsync(delay) : leaseLoop.StopAsync();
 
     private async Task StartElectionProcessAsync(CancellationToken cancellationToken)
     {
         // Initial attempt to acquire leadership
         await TryAcquireLeadershipInternalAsync(cancellationToken);
 
-        // Start the appropriate timer based on current status
-        if (currentStatus.IsLeader)
-        {
-            StartHeartbeatTimer();
-        }
-        else
-        {
-            StartElectionTimer();
-        }
+        // Send heartbeats if the attempt acquired leadership, otherwise try again on the election interval
+        await RestartLeaseLoopAsync().ConfigureAwait(false);
     }
 
     private async Task<bool> TryAcquireLeadershipInternalAsync(CancellationToken cancellationToken)
@@ -667,11 +668,16 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
     {
         LeadershipAcquisitionResult result = await TryAcquireLeadershipCoreAsync(cancellationToken);
 
-        // Keep retrying only while this instance participates in the election.
-        // Do not reset an election timer that is already running.
-        if (!result.IsAcquired && participating && electionTimer == null)
+        if (result.IsAcquired)
         {
-            StartElectionTimer();
+            // Send heartbeats, counted from this acquisition
+            await leaseLoop.RestartAsync(options.HeartbeatInterval).ConfigureAwait(false);
+        }
+        else if (participating && !leaseLoop.IsRunning)
+        {
+            // Keep retrying only while this instance participates in the election.
+            // Do not reset election attempts that are already running.
+            await leaseLoop.RestartAsync(options.ElectionInterval).ConfigureAwait(false);
         }
 
         return result;
@@ -679,7 +685,7 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
     /// <summary>
     /// The single implementation of a leadership acquisition attempt, shared by both public acquire methods,
-    /// the initial attempt in <see cref="StartElectionProcessAsync"/> and the election timer.
+    /// the initial attempt in <see cref="StartElectionProcessAsync"/> and the election attempts of the lease loop.
     /// All side effects of a successful acquisition happen here. Must be called while holding <see cref="stateLock"/>.
     /// </summary>
     /// <remarks>
@@ -699,17 +705,14 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
 
             if (acquired)
             {
+                DateTimeOffset now = timeProvider.GetUtcNow();
                 var leaderInfo = new LeaderInfo(
                     ParticipantId,
-                    DateTimeOffset.UtcNow,
-                    DateTimeOffset.UtcNow,
+                    now,
+                    now,
                     options.Metadata);
 
                 await UpdateStatusAsync(LeadershipStatus.Leader(leaderInfo), cancellationToken);
-
-                // Stop election timer and start heartbeat timer
-                await DisposeTimerAsync(ref electionTimer).ConfigureAwait(false);
-                StartHeartbeatTimer();
 
                 logger.LogInformation("Successfully acquired leadership for participant {ParticipantId}", ParticipantId);
                 return LeadershipAcquisitionResult.Acquired(leaderInfo);
@@ -732,109 +735,34 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
         }
     }
 
-    private void StartHeartbeatTimer()
+    /// <summary>
+    /// One tick of the lease loop: a heartbeat while this instance is the leader, or an election attempt
+    /// while it participates in the election.
+    /// </summary>
+    /// <param name="cancellationToken">Cancelled when the loop is stopped or the service shuts down.</param>
+    /// <returns>The delay until the next tick, or <see langword="null"/> to end the loop.</returns>
+    private async Task<TimeSpan?> LeaseTickAsync(CancellationToken cancellationToken)
     {
-        heartbeatTimer?.Dispose();
-        heartbeatTimer = new Timer(
-            HeartbeatTimerCallback,
-            null,
-            options.HeartbeatInterval,
-            options.HeartbeatInterval);
-    }
-
-    private void StartElectionTimer()
-    {
-        electionTimer?.Dispose();
-        electionTimer = new Timer(
-            ElectionTimerCallback,
-            null,
-            options.ElectionInterval,
-            options.ElectionInterval);
-    }
-
-    private async void HeartbeatTimerCallback(object? state)
-    {
-        // Register as an in-progress operation; exit early if disposed
-        if (!TryEnterOperation())
-            return;
+        if (IsDisposed)
+            return null;
 
         try
         {
-            await HeartbeatCallbackAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Unhandled exception in heartbeat timer callback for participant {ParticipantId}", ParticipantId);
-        }
-        finally
-        {
-            ExitOperation();
-        }
-    }
-
-    private async void ElectionTimerCallback(object? state)
-    {
-        // Register as an in-progress operation; exit early if disposed
-        if (!TryEnterOperation())
-            return;
-
-        try
-        {
-            await ElectionCallbackAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Unhandled exception in election timer callback for participant {ParticipantId}", ParticipantId);
-        }
-        finally
-        {
-            ExitOperation();
-        }
-    }
-
-    private async Task HeartbeatCallbackAsync()
-    {
-        if (IsDisposed || cancellationTokenSource.Token.IsCancellationRequested)
-        {
-            return;
-        }
-
-        try
-        {
-            await stateLock.WaitAsync(cancellationTokenSource.Token);
+            // Wait with the token of the loop. A caller that holds stateLock and stops or restarts the loop
+            // cancels this wait, so the tick never runs for a schedule that has ended.
+            await stateLock.WaitAsync(cancellationToken);
             try
             {
                 // Double-check disposal state after acquiring lock
                 if (IsDisposed)
-                    return;
+                    return null;
 
-                if (!currentStatus.IsLeader)
-                {
-                    return;
-                }
+                if (currentStatus.IsLeader)
+                    await HeartbeatAsync(cancellationToken);
+                else if (participating)
+                    await TryAcquireLeadershipInternalAsync(cancellationToken);
 
-                bool heartbeatSuccessful = await provider.UpdateHeartbeatAsync(
-                    options.ElectionGroup,
-                    ParticipantId,
-                    options.Metadata,
-                    cancellationTokenSource.Token);
-
-                if (!heartbeatSuccessful)
-                {
-                    // We lost leadership
-                    logger.LogWarning("Lost leadership for participant {ParticipantId}", ParticipantId);
-
-                    await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationTokenSource.Token);
-
-                    // Stop heartbeat timer, and start election timer if this instance participates
-                    await DisposeTimerAsync(ref heartbeatTimer).ConfigureAwait(false);
-                    if (participating)
-                        StartElectionTimer();
-                }
-                else if (options.EnableDetailedLogging)
-                {
-                    logger.LogDebug("Heartbeat successful for leader {ParticipantId}", ParticipantId);
-                }
+                return NextTickDelay();
             }
             finally
             {
@@ -844,65 +772,49 @@ public sealed class LeaderElectionService : BackgroundService, ILeaderElectionSe
         catch (ObjectDisposedException)
         {
             // Expected during disposal - stateLock may be disposed
-            // Silently ignore as this is a normal shutdown scenario
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Renews leadership. When the provider reports that this instance is no longer the leader, the status
+    /// changes to no leader, and the next tick of the lease loop follows from that.
+    /// Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private async Task HeartbeatAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            bool heartbeatSuccessful = await provider.UpdateHeartbeatAsync(
+                options.ElectionGroup,
+                ParticipantId,
+                options.Metadata,
+                cancellationToken);
+
+            if (!heartbeatSuccessful)
+            {
+                // We lost leadership
+                logger.LogWarning("Lost leadership for participant {ParticipantId}", ParticipantId);
+
+                await UpdateStatusAsync(LeadershipStatus.NoLeader(), cancellationToken);
+            }
+            else if (options.EnableDetailedLogging)
+            {
+                logger.LogDebug("Heartbeat successful for leader {ParticipantId}", ParticipantId);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The loop was stopped; let it end
+            throw;
         }
         catch (OperationCanceledException)
         {
-            // Expected during cancellation - ignore
+            // A cancellation inside the provider - ignore, the next heartbeat tries again
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Error during heartbeat for participant {ParticipantId}", ParticipantId);
-        }
-    }
-
-    private async Task ElectionCallbackAsync()
-    {
-        if (IsDisposed || cancellationTokenSource.Token.IsCancellationRequested)
-        {
-            return;
-        }
-
-        try
-        {
-            await stateLock.WaitAsync(cancellationTokenSource.Token);
-            try
-            {
-                // Double-check disposal state after acquiring lock
-                if (IsDisposed)
-                    return;
-
-                if (currentStatus.IsLeader)
-                {
-                    return;
-                }
-
-                // The election timer was stopped (for example by StepDownAsync) while this callback
-                // waited for the lock. Do not run an election tick for a stopped timer.
-                if (electionTimer is null)
-                {
-                    return;
-                }
-
-                await TryAcquireLeadershipInternalAsync(cancellationTokenSource.Token);
-            }
-            finally
-            {
-                stateLock.Release();
-            }
-        }
-        catch (ObjectDisposedException)
-        {
-            // Expected during disposal - stateLock may be disposed
-            // Silently ignore as this is a normal shutdown scenario
-        }
-        catch (OperationCanceledException)
-        {
-            // Expected during cancellation - ignore
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Error during election attempt for participant {ParticipantId}", ParticipantId);
         }
     }
 

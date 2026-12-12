@@ -30,6 +30,8 @@ public static class LeaderElectionServiceExtensions
         ThrowIfAlreadyRegistered(services, name: null);
 
         services.AddSingleton(new LeaderElectionRegistration(null));
+        // One clock for every service and provider in the container, so that they agree on lease times.
+        services.TryAddSingleton(TimeProvider.System);
 
         if (configureOptions != null)
         {
@@ -162,6 +164,8 @@ public static class LeaderElectionServiceExtensions
         ThrowIfAlreadyRegistered(services, name);
 
         services.AddKeyedSingleton(name, new LeaderElectionRegistration(name));
+        // One clock for every service and provider in the container, so that they agree on lease times.
+        services.TryAddSingleton(TimeProvider.System);
 
         // The election group defaults to the name. This runs before the caller's action, so the caller can override it.
         services.AddOptions<LeaderElectionOptions>(name).Configure(options => options.ElectionGroup = name);

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace MultiLock.InMemory;
@@ -11,6 +12,7 @@ namespace MultiLock.InMemory;
 public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
 {
     private readonly ILogger<InMemoryLeaderElectionProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly ConcurrentDictionary<string, LeaderRecord> leaders = new();
     private readonly object @lock = new();
     private volatile bool isDisposed;
@@ -19,9 +21,27 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
     /// Initializes a new instance of the <see cref="InMemoryLeaderElectionProvider"/> class.
     /// </summary>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public InMemoryLeaderElectionProvider(ILogger<InMemoryLeaderElectionProvider> logger)
+        : this(logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="InMemoryLeaderElectionProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public InMemoryLeaderElectionProvider(
+        ILogger<InMemoryLeaderElectionProvider> logger,
+        TimeProvider timeProvider)
     {
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
     /// <inheritdoc />
@@ -40,7 +60,7 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
 
         lock (@lock)
         {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
             DateTimeOffset expiryTime = now.Subtract(lockTimeout);
 
             if (leaders.TryGetValue(electionGroup, out LeaderRecord? existingLeader))
@@ -113,7 +133,7 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
                 var updatedLeader = new LeaderRecord(
                     participantId,
                     existingLeader.LeadershipAcquiredAt,
-                    DateTimeOffset.UtcNow,
+                    timeProvider.GetUtcNow(),
                     new Dictionary<string, string>(metadata));
 
                 leaders.AddOrUpdate(electionGroup, updatedLeader, (_, _) => updatedLeader);

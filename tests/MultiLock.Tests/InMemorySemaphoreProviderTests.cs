@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 using Shouldly;
 using Xunit;
@@ -262,29 +263,20 @@ public class InMemorySemaphoreProviderTests : IDisposable
         var metadata = new Dictionary<string, string>();
         var shortTimeout = TimeSpan.FromMilliseconds(100);
         const int maxCount = 1;
+        var clock = new FakeTimeProvider();
+        using var clockProvider = new InMemorySemaphoreProvider(
+            loggerFactory.CreateLogger<InMemorySemaphoreProvider>(), clock);
 
-        // First holder acquires with short timeout
-        await provider.TryAcquireAsync(semaphoreName, "holder-1", maxCount, metadata, shortTimeout);
+        // First holder acquires with short timeout, and then sends no heartbeat.
+        await clockProvider.TryAcquireAsync(semaphoreName, "holder-1", maxCount, metadata, shortTimeout);
 
-        // Poll until the slot is considered expired or the deadline is reached.
-        // Using a bounded loop avoids fragile fixed delays that fail on slow CI machines.
-        bool result = false;
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!deadline.Token.IsCancellationRequested)
-        {
-            result = await provider.TryAcquireAsync(semaphoreName, "holder-2", maxCount, metadata, shortTimeout);
-            if (result)
-                break;
+        // The slot expires once the timeout has passed.
+        clock.Advance(shortTimeout - TimeSpan.FromTicks(1));
+        (await clockProvider.TryAcquireAsync(semaphoreName, "holder-2", maxCount, metadata, shortTimeout)).ShouldBeFalse();
+        clock.Advance(TimeSpan.FromTicks(2));
 
-            try
-            {
-                await Task.Delay(10, deadline.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-        }
+        // Act
+        bool result = await clockProvider.TryAcquireAsync(semaphoreName, "holder-2", maxCount, metadata, shortTimeout);
 
         // Assert
         result.ShouldBeTrue();

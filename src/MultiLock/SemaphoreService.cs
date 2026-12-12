@@ -1,5 +1,6 @@
 ﻿using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -14,6 +15,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     private readonly ISemaphoreProvider provider;
     private readonly SemaphoreOptions options;
     private readonly ILogger<SemaphoreService> logger;
+    private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim stateLock = new(1, 1);
     private readonly CancellationTokenSource cancellationTokenSource = new();
     private readonly Channel<SemaphoreChangedEventArgs> broadcastChannel;
@@ -21,11 +23,11 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     private readonly object subscriberLock = new();
 
     private SemaphoreStatus currentStatus;
-    private Timer? heartbeatTimer;
-    private Timer? acquisitionTimer;
+    // Sends heartbeats while this instance holds a slot, and tries to acquire one while it does not and
+    // should acquire in the background. See LeaseTickAsync.
+    private readonly LeaseLoop leaseLoop;
     private readonly Task broadcastTask;
     private volatile bool isDisposed;
-    private volatile int activeCallbacks;
 
     // Number of WaitForSlotAsync calls in progress. Changed with Interlocked, so that a waiter can
     // leave without waiting for stateLock.
@@ -46,14 +48,37 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     /// <param name="provider">The semaphore provider.</param>
     /// <param name="options">The semaphore options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The service uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public SemaphoreService(
         ISemaphoreProvider provider,
         IOptions<SemaphoreOptions> options,
         ILogger<SemaphoreService> logger)
+        : this(provider, options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SemaphoreService"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="provider">The semaphore provider.</param>
+    /// <param name="options">The semaphore options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for heartbeats, acquisition attempts, retry delays, wait timeouts and timestamps. Give the
+    /// provider the same clock, so that the service and the provider agree on when a slot expires. The
+    /// dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public SemaphoreService(
+        ISemaphoreProvider provider,
+        IOptions<SemaphoreOptions> options,
+        ILogger<SemaphoreService> logger,
+        TimeProvider timeProvider)
     {
         this.provider = provider ?? throw new ArgumentNullException(nameof(provider));
         this.options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -66,6 +91,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             SingleReader = true
         };
         broadcastChannel = Channel.CreateUnbounded<SemaphoreChangedEventArgs>(channelOptions);
+        leaseLoop = new LeaseLoop(this.timeProvider, LeaseTickAsync, this.logger, cancellationTokenSource.Token);
         broadcastTask = Task.Run(BroadcastEventsAsync);
 
         this.logger.LogInformation(
@@ -107,7 +133,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         await stateLock.WaitAsync(cancellationToken);
         try
         {
-            if (heartbeatTimer != null || acquisitionTimer != null)
+            if (leaseLoop.IsRunning)
                 return;
 
             logger.LogInformation("Starting semaphore service for holder {HolderId}", HolderId);
@@ -135,7 +161,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
                 try
                 {
                     await provider.ReleaseAsync(options.SemaphoreName, HolderId, cancellationToken);
-                    UpdateStatus(SemaphoreStatus.Waiting(Math.Max(0, currentStatus.CurrentCount - 1), options.MaxCount, null));
+                    UpdateStatus(SemaphoreStatus.Waiting(Math.Max(0, currentStatus.CurrentCount - 1), options.MaxCount, null, timeProvider.GetUtcNow()));
                 }
                 catch (Exception ex)
                 {
@@ -158,7 +184,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
             await cancellationTokenSource.CancelAsync();
 
-            await DisposeTimersAsync();
+            await leaseLoop.StopAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -188,7 +214,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         {
             if (options.AutoStart)
             {
-                return await TryAcquireInternalAsync(null, cancellationToken)
+                return await TryAcquireForCallerInternalAsync(null, cancellationToken)
                     ? (true, null, currentStatus.FencingToken)
                     : (false, null, null);
             }
@@ -214,7 +240,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             // published, and that status is published together with this claim.
             // Each status change occurs while stateLock is held, so the status still is the one that
             // this acquisition published.
-            bool acquired = await TryAcquireInternalAsync(claim, cancellationToken);
+            bool acquired = await TryAcquireForCallerInternalAsync(claim, cancellationToken);
             return acquired ? (true, claim, currentStatus.FencingToken) : (false, null, null);
         }
         finally
@@ -258,15 +284,15 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
                 "release slot",
                 cancellationToken);
 
-            UpdateStatus(SemaphoreStatus.Waiting(Math.Max(0, currentStatus.CurrentCount - 1), options.MaxCount, null));
+            UpdateStatus(SemaphoreStatus.Waiting(Math.Max(0, currentStatus.CurrentCount - 1), options.MaxCount, null, timeProvider.GetUtcNow()));
 
-            await DisposeHeartbeatTimerAsync();
-
-            // With AutoStart = false the caller controls acquisition. Do not take the slot back in
-            // the background after a release, unless a WaitForSlotAsync call is waiting for it. Such
-            // a waiter gets an immediate attempt, so that it does not wait for a full interval.
+            // Stop the heartbeats. With AutoStart = false the caller controls acquisition. Do not take the
+            // slot back in the background after a release, unless a WaitForSlotAsync call is waiting for
+            // it. Such a waiter gets an immediate attempt, so that it does not wait for a full interval.
             if (ShouldAcquireInBackground)
-                StartAcquisitionTimer(options.AutoStart ? null : TimeSpan.Zero);
+                await leaseLoop.RestartAsync(options.AutoStart ? options.AcquisitionInterval : TimeSpan.Zero).ConfigureAwait(false);
+            else
+                await leaseLoop.StopAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -284,12 +310,12 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             return null;
 
         // Release through the service (not the provider directly) so disposing the scope also stops
-        // the heartbeat timer and updates the published status, keeping lifecycle state consistent.
+        // the heartbeats and updates the published status, keeping lifecycle state consistent.
         // With AutoStart = false the scope releases only its own claim: if the slot was released or
         // lost in the meantime and another caller owns it now, disposing this scope does nothing.
         return new SemaphoreAcquisition(
             HolderId,
-            DateTimeOffset.UtcNow,
+            timeProvider.GetUtcNow(),
             options.Metadata,
             fencingToken,
             () => new ValueTask(ReleaseCoreAsync(claim, CancellationToken.None)),
@@ -367,7 +393,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         ThrowIfDisposed();
 
-        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var timeoutCts = new CancellationTokenSource(timeout, timeProvider);
         // localCts combines the caller's token, the timeout, and the "already holding" early-exit.
         using var localCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
@@ -510,19 +536,20 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
         isDisposed = true;
         await cancellationTokenSource.CancelAsync();
-        await DisposeTimersAsync();
 
-        var waitStart = DateTime.UtcNow;
+        // Stop the lease loop for good and wait for a heartbeat or acquisition attempt in progress. The wait
+        // is a guard against work that hangs, so it uses real time: a fake clock that nobody moves on must
+        // not block disposal.
         var maxWait = TimeSpan.FromSeconds(10);
-
-        while (activeCallbacks > 0 && DateTime.UtcNow - waitStart < maxWait)
-            await Task.Delay(10).ConfigureAwait(false);
-
-        if (activeCallbacks > 0)
+        try
+        {
+            await leaseLoop.DisposeAsync().AsTask().WaitAsync(maxWait, TimeProvider.System).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
         {
             logger.LogWarning(
-                "Disposing SemaphoreService with {ActiveCallbacks} active callbacks still running after {MaxWait}s timeout",
-                activeCallbacks, maxWait.TotalSeconds);
+                "Disposing SemaphoreService with a heartbeat or acquisition attempt still running after {MaxWait}s timeout",
+                maxWait.TotalSeconds);
         }
 
         stateLock.Dispose();
@@ -572,7 +599,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     private bool ShouldAcquireInBackground => options.AutoStart || Volatile.Read(ref activeWaiters) > 0;
 
     /// <summary>
-    /// Registers a waiter. With AutoStart = false no acquisition timer runs, so the waiter starts
+    /// Registers a waiter. With AutoStart = false no acquisition attempts run, so the waiter starts
     /// one (with an immediate first attempt) to make the wait able to complete.
     /// </summary>
     private async Task BeginWaitAsync(CancellationToken cancellationToken)
@@ -586,14 +613,14 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
         // Register under stateLock, also when another caller holds the slot. ReleaseAsync reads the
         // number of waiters under the same lock, so it either sees this waiter and starts the
-        // acquisition timer, or it completes first and the timer starts here.
+        // acquisition attempts, or it completes first and the attempts start here.
         await stateLock.WaitAsync(cancellationToken);
         try
         {
             Interlocked.Increment(ref activeWaiters);
 
             if (!currentStatus.IsHolding)
-                StartAcquisitionTimer(TimeSpan.Zero);
+                await leaseLoop.RestartAsync(TimeSpan.Zero).ConfigureAwait(false);
         }
         finally
         {
@@ -603,8 +630,8 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
     /// <summary>
     /// Removes a waiter. This does not wait for stateLock, so a wait that timed out or was
-    /// cancelled returns immediately. With AutoStart = false, the next acquisition timer callback
-    /// sees that no caller waits for a slot and stops the timer.
+    /// cancelled returns immediately. With AutoStart = false, the next acquisition attempt of the lease
+    /// loop sees that no caller waits for a slot and ends the loop.
     /// </summary>
     private void EndWait() => Interlocked.Decrement(ref activeWaiters);
 
@@ -642,11 +669,47 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     {
         await TryAcquireInternalAsync(null, cancellationToken);
 
-        if (currentStatus.IsHolding)
-            StartHeartbeatTimer();
-        else
-            StartAcquisitionTimer();
+        // Send heartbeats if the attempt acquired a slot, otherwise try again on the acquisition interval
+        await RestartLeaseLoopAsync().ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// An acquisition that a caller asked for. When it succeeds, the heartbeats start, counted from this
+    /// acquisition. Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private async Task<bool> TryAcquireForCallerInternalAsync(object? claim, CancellationToken cancellationToken)
+    {
+        bool acquired = await TryAcquireInternalAsync(claim, cancellationToken);
+        if (acquired)
+            await leaseLoop.RestartAsync(options.HeartbeatInterval).ConfigureAwait(false);
+
+        return acquired;
+    }
+
+    /// <summary>
+    /// The loop that sends heartbeats and makes acquisition attempts. Internal so that tests can drive it with a fake clock.
+    /// </summary>
+    internal LeaseLoop LeaseLoop => leaseLoop;
+
+    /// <summary>
+    /// The delay until the next tick of the lease loop, derived from the state of this instance: the heartbeat
+    /// interval while it holds a slot, the acquisition interval while it should acquire in the background, and
+    /// <see langword="null"/> (no more ticks) otherwise. Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private TimeSpan? NextTickDelay()
+    {
+        if (currentStatus.IsHolding)
+            return options.HeartbeatInterval;
+
+        return ShouldAcquireInBackground ? options.AcquisitionInterval : null;
+    }
+
+    /// <summary>
+    /// Starts the lease loop again with the delay that the current state asks for, or stops it when the state
+    /// asks for no ticks. Must be called while holding <see cref="stateLock"/>, and never from the tick itself.
+    /// </summary>
+    private Task RestartLeaseLoopAsync() =>
+        NextTickDelay() is { } delay ? leaseLoop.RestartAsync(delay) : leaseLoop.StopAsync();
 
     /// <param name="claim">
     /// The caller that owns the slot if the acquisition succeeds, or null for a background
@@ -687,17 +750,15 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
 
                 if (result.Acquired)
                 {
-                    UpdateStatus(SemaphoreStatus.Holding(currentCount, options.MaxCount, result.FencingToken), claim);
-
-                    await DisposeAcquisitionTimerAsync();
-                    StartHeartbeatTimer();
+                    UpdateStatus(SemaphoreStatus.Holding(currentCount, options.MaxCount, result.FencingToken, timeProvider.GetUtcNow()), claim);
 
                     logger.LogInformation("Successfully acquired slot for holder {HolderId}", HolderId);
                     return true;
                 }
                 else
                 {
-                    UpdateStatus(SemaphoreStatus.Waiting(currentCount, options.MaxCount, DateTimeOffset.UtcNow.Add(options.AcquisitionInterval)));
+                    DateTimeOffset now = timeProvider.GetUtcNow();
+                    UpdateStatus(SemaphoreStatus.Waiting(currentCount, options.MaxCount, now.Add(options.AcquisitionInterval), now));
 
                     logger.LogDebug("Failed to acquire slot for holder {HolderId}. Semaphore is full.", HolderId);
                     return false;
@@ -747,7 +808,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
                         "Attempt {Attempt} to {OperationName} for holder {HolderId} failed. Retrying in {Delay}ms",
                         attempt, operationName, HolderId, delay.TotalMilliseconds);
 
-                await Task.Delay(delay, cancellationToken);
+                await Task.Delay(delay, timeProvider, cancellationToken);
             }
         }
 
@@ -784,110 +845,35 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         return TimeSpan.FromMilliseconds(cappedMs);
     }
 
-    private void StartHeartbeatTimer()
-    {
-        heartbeatTimer?.Dispose();
-        heartbeatTimer = new Timer(
-            HeartbeatTimerCallback,
-            null,
-            options.HeartbeatInterval,
-            options.HeartbeatInterval);
-    }
-
-    private void StartAcquisitionTimer(TimeSpan? dueTime = null)
-    {
-        acquisitionTimer?.Dispose();
-        acquisitionTimer = new Timer(
-            AcquisitionTimerCallback,
-            null,
-            dueTime ?? options.AcquisitionInterval,
-            options.AcquisitionInterval);
-    }
-
-    private async void HeartbeatTimerCallback(object? state)
+    /// <summary>
+    /// One tick of the lease loop: a heartbeat while this instance holds a slot, or an acquisition attempt
+    /// while it should acquire in the background.
+    /// </summary>
+    /// <param name="cancellationToken">Cancelled when the loop is stopped or the service shuts down.</param>
+    /// <returns>The delay until the next tick, or <see langword="null"/> to end the loop.</returns>
+    private async Task<TimeSpan?> LeaseTickAsync(CancellationToken cancellationToken)
     {
         if (isDisposed)
-            return;
-
-        Interlocked.Increment(ref activeCallbacks);
-        try
-        {
-            await HeartbeatCallbackAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Unhandled exception in heartbeat timer callback for holder {HolderId}", HolderId);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref activeCallbacks);
-        }
-    }
-
-    private async void AcquisitionTimerCallback(object? state)
-    {
-        if (isDisposed)
-            return;
-
-        Interlocked.Increment(ref activeCallbacks);
-        try
-        {
-            await AcquisitionCallbackAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Unhandled exception in acquisition timer callback for holder {HolderId}", HolderId);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref activeCallbacks);
-        }
-    }
-
-    private async Task HeartbeatCallbackAsync()
-    {
-        if (isDisposed || cancellationTokenSource.Token.IsCancellationRequested)
-            return;
+            return null;
 
         try
         {
-            await stateLock.WaitAsync(cancellationTokenSource.Token);
+            // Wait with the token of the loop. A caller that holds stateLock and stops or restarts the loop
+            // cancels this wait, so the tick never runs for a schedule that has ended.
+            await stateLock.WaitAsync(cancellationToken);
             try
             {
                 if (isDisposed)
-                    return;
+                    return null;
 
-                if (!currentStatus.IsHolding)
-                    return;
+                if (currentStatus.IsHolding)
+                    await HeartbeatAsync(cancellationToken);
+                else if (ShouldAcquireInBackground)
+                    await AcquireInBackgroundAsync(cancellationToken);
 
-                bool heartbeatSuccessful = await ExecuteWithRetryAsync(
-                    async ct => await provider.UpdateHeartbeatAsync(
-                        options.SemaphoreName,
-                        HolderId,
-                        options.Metadata,
-                        ct),
-                    "update heartbeat",
-                    cancellationTokenSource.Token);
-
-                if (!heartbeatSuccessful)
-                {
-                    logger.LogWarning("Lost slot for holder {HolderId}", HolderId);
-
-                    int currentCount = await provider.GetCurrentCountAsync(options.SemaphoreName, options.HeartbeatTimeout, cancellationTokenSource.Token);
-                    // With AutoStart = false the service does not take a lost slot back by itself.
-                    bool acquireAgain = ShouldAcquireInBackground;
-                    DateTimeOffset? nextAttempt = acquireAgain ? DateTimeOffset.UtcNow.Add(options.AcquisitionInterval) : null;
-                    UpdateStatus(SemaphoreStatus.Waiting(currentCount, options.MaxCount, nextAttempt));
-
-                    await DisposeHeartbeatTimerAsync();
-
-                    if (acquireAgain)
-                        StartAcquisitionTimer();
-                }
-                else if (options.EnableDetailedLogging)
-                {
-                    logger.LogDebug("Heartbeat successful for holder {HolderId}", HolderId);
-                }
+                // With AutoStart = false and no WaitForSlotAsync caller left, this is null: the loop ends and
+                // does not acquire a slot that no caller waits for.
+                return NextTickDelay();
             }
             finally
             {
@@ -897,58 +883,77 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         catch (ObjectDisposedException)
         {
             // Expected during disposal
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Renews the held slot. When the provider reports that the slot is lost, the status changes to waiting,
+    /// and the next tick of the lease loop follows from that. Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private async Task HeartbeatAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            bool heartbeatSuccessful = await ExecuteWithRetryAsync(
+                async ct => await provider.UpdateHeartbeatAsync(
+                    options.SemaphoreName,
+                    HolderId,
+                    options.Metadata,
+                    ct),
+                "update heartbeat",
+                cancellationToken);
+
+            if (!heartbeatSuccessful)
+            {
+                logger.LogWarning("Lost slot for holder {HolderId}", HolderId);
+
+                int currentCount = await provider.GetCurrentCountAsync(options.SemaphoreName, options.HeartbeatTimeout, cancellationToken);
+                // With AutoStart = false the service does not take a lost slot back by itself.
+                bool acquireAgain = ShouldAcquireInBackground;
+                DateTimeOffset now = timeProvider.GetUtcNow();
+                DateTimeOffset? nextAttempt = acquireAgain ? now.Add(options.AcquisitionInterval) : null;
+                UpdateStatus(SemaphoreStatus.Waiting(currentCount, options.MaxCount, nextAttempt, now));
+            }
+            else if (options.EnableDetailedLogging)
+            {
+                logger.LogDebug("Heartbeat successful for holder {HolderId}", HolderId);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The loop was stopped; let it end
+            throw;
         }
         catch (OperationCanceledException)
         {
-            // Expected during cancellation
+            // A cancellation inside the provider - ignore, the next heartbeat tries again
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not ObjectDisposedException)
         {
             logger.LogWarning(ex, "Error during heartbeat for holder {HolderId}", HolderId);
         }
     }
 
-    private async Task AcquisitionCallbackAsync()
+    /// <summary>
+    /// Tries to acquire a slot in the background. Must be called while holding <see cref="stateLock"/>.
+    /// </summary>
+    private async Task AcquireInBackgroundAsync(CancellationToken cancellationToken)
     {
-        if (isDisposed || cancellationTokenSource.Token.IsCancellationRequested)
-            return;
-
         try
         {
-            await stateLock.WaitAsync(cancellationTokenSource.Token);
-            try
-            {
-                if (isDisposed)
-                    return;
-
-                if (currentStatus.IsHolding)
-                    return;
-
-                // With AutoStart = false the timer runs only for WaitForSlotAsync callers. When the
-                // last waiter has left, stop the timer and do not acquire a slot that no caller
-                // waits for.
-                if (!ShouldAcquireInBackground)
-                {
-                    await DisposeAcquisitionTimerAsync();
-                    return;
-                }
-
-                await TryAcquireInternalAsync(null, cancellationTokenSource.Token);
-            }
-            finally
-            {
-                stateLock.Release();
-            }
+            await TryAcquireInternalAsync(null, cancellationToken);
         }
-        catch (ObjectDisposedException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // Expected during disposal
+            // The loop was stopped; let it end
+            throw;
         }
         catch (OperationCanceledException)
         {
-            // Expected during cancellation
+            // A cancellation inside the provider - ignore, the next attempt tries again
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not ObjectDisposedException)
         {
             logger.LogWarning(ex, "Error during acquisition attempt for holder {HolderId}", HolderId);
         }
@@ -982,30 +987,6 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
                 foreach (Channel<SemaphoreChangedEventArgs> channel in subscriberChannels)
                     channel.Writer.TryWrite(eventArgs);
             }
-        }
-    }
-
-    private async Task DisposeTimersAsync()
-    {
-        await DisposeHeartbeatTimerAsync();
-        await DisposeAcquisitionTimerAsync();
-    }
-
-    private async Task DisposeHeartbeatTimerAsync()
-    {
-        if (heartbeatTimer != null)
-        {
-            await heartbeatTimer.DisposeAsync().ConfigureAwait(false);
-            heartbeatTimer = null;
-        }
-    }
-
-    private async Task DisposeAcquisitionTimerAsync()
-    {
-        if (acquisitionTimer != null)
-        {
-            await acquisitionTimer.DisposeAsync().ConfigureAwait(false);
-            acquisitionTimer = null;
         }
     }
 }

@@ -28,9 +28,18 @@ public sealed record SemaphoreHolder(
     /// </summary>
     /// <param name="timeout">The timeout duration after which a slot is considered unhealthy.</param>
     /// <returns>True if the slot is healthy; otherwise, false.</returns>
-    public bool IsHealthy(TimeSpan timeout)
+    public bool IsHealthy(TimeSpan timeout) => IsHealthy(timeout, TimeProvider.System);
+
+    /// <summary>
+    /// Determines whether the holder's slot is still healthy based on the specified timeout, measured with the given clock.
+    /// </summary>
+    /// <param name="timeout">The timeout duration after which a slot is considered unhealthy.</param>
+    /// <param name="timeProvider">The clock to compare <see cref="LastHeartbeat"/> with. Use the clock of the provider.</param>
+    /// <returns>True if the slot is healthy; otherwise, false.</returns>
+    public bool IsHealthy(TimeSpan timeout, TimeProvider timeProvider)
     {
-        return DateTimeOffset.UtcNow - LastHeartbeat < timeout;
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        return timeProvider.GetUtcNow() - LastHeartbeat < timeout;
     }
 }
 

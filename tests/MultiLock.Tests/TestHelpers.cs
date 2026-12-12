@@ -1,5 +1,8 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 
 namespace MultiLock.Tests;
@@ -106,5 +109,83 @@ public static class TestHelpers
 
         return serviceCollection.BuildServiceProvider();
     }
-}
 
+    /// <summary>
+    /// How long a test waits for work that a move of a <see cref="FakeTimeProvider"/> has started. This is real
+    /// time, but a passing test never waits this long: the work is already due.
+    /// </summary>
+    public static readonly TimeSpan FakeClockWaitTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Moves the fake clock on and waits until the lease loop has completed the tick that the move started.
+    /// </summary>
+    /// <param name="clock">The fake clock that the loop uses.</param>
+    /// <param name="loop">The lease loop of a service.</param>
+    /// <param name="by">How far to move the clock. It must reach the next tick of the loop.</param>
+    /// <remarks>
+    /// Call this only when no tick is in progress, for example after the call that started or restarted the
+    /// loop has returned, or after an earlier call to this method. Moving the clock by several periods at once
+    /// runs one tick: the loop combines missed ticks.
+    /// </remarks>
+    internal static async Task AdvanceAndWaitForTickAsync(this FakeTimeProvider clock, LeaseLoop loop, TimeSpan by)
+    {
+        long before = loop.CompletedTicks;
+        clock.Advance(by);
+        await loop.WaitForTicksAsync(before + 1).WaitAsync(FakeClockWaitTimeout);
+    }
+
+    /// <summary>
+    /// Moves the fake clock on in steps of <paramref name="step"/> and waits for the tick of each step.
+    /// </summary>
+    /// <param name="clock">The fake clock that the loop uses.</param>
+    /// <param name="loop">The lease loop of a service.</param>
+    /// <param name="step">The period of the loop.</param>
+    /// <param name="ticks">The number of ticks to run.</param>
+    internal static async Task RunTicksAsync(this FakeTimeProvider clock, LeaseLoop loop, TimeSpan step, int ticks)
+    {
+        for (int i = 0; i < ticks; i++)
+            await clock.AdvanceAndWaitForTickAsync(loop, step);
+    }
+
+    /// <summary>
+    /// Creates an in-memory leader election provider and a service on the same fake clock, so that the service
+    /// and the provider agree on when a lease expires.
+    /// </summary>
+    public static (LeaderElectionService Service, InMemoryLeaderElectionProvider Provider) CreateInMemoryLeaderElection(
+        FakeTimeProvider clock,
+        LeaderElectionOptions options)
+    {
+        var provider = new InMemoryLeaderElectionProvider(NullLogger<InMemoryLeaderElectionProvider>.Instance, clock);
+        return (CreateLeaderElectionService(provider, options, clock), provider);
+    }
+
+    /// <summary>
+    /// Creates a leader election service on the given clock. Give the provider the same clock.
+    /// </summary>
+    public static LeaderElectionService CreateLeaderElectionService(
+        ILeaderElectionProvider provider,
+        LeaderElectionOptions options,
+        TimeProvider clock) =>
+        new(provider, Options.Create(options), NullLogger<LeaderElectionService>.Instance, clock);
+
+    /// <summary>
+    /// Creates an in-memory semaphore provider and a service on the same fake clock, so that the service and
+    /// the provider agree on when a slot expires.
+    /// </summary>
+    public static (SemaphoreService Service, InMemorySemaphoreProvider Provider) CreateInMemorySemaphore(
+        FakeTimeProvider clock,
+        SemaphoreOptions options)
+    {
+        var provider = new InMemorySemaphoreProvider(NullLogger<InMemorySemaphoreProvider>.Instance, clock);
+        return (CreateSemaphoreService(provider, options, clock), provider);
+    }
+
+    /// <summary>
+    /// Creates a semaphore service on the given clock. Give the provider the same clock.
+    /// </summary>
+    public static SemaphoreService CreateSemaphoreService(
+        ISemaphoreProvider provider,
+        SemaphoreOptions options,
+        TimeProvider clock) =>
+        new(provider, Options.Create(options), NullLogger<SemaphoreService>.Instance, clock);
+}

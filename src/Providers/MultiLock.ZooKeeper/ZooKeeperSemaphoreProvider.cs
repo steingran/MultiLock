@@ -1,5 +1,6 @@
 ﻿using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -36,6 +37,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
 {
     private readonly ZooKeeperSemaphoreOptions options;
     private readonly ILogger<ZooKeeperSemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly Dictionary<string, Dictionary<string, string>> activeNodes = new();
     private readonly object nodeLock = new();
@@ -50,12 +52,32 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
     /// </summary>
     /// <param name="options">The ZooKeeper options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public ZooKeeperSemaphoreProvider(
         IOptions<ZooKeeperSemaphoreOptions> options,
         ILogger<ZooKeeperSemaphoreProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ZooKeeperSemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public ZooKeeperSemaphoreProvider(
+        IOptions<ZooKeeperSemaphoreOptions> options,
+        ILogger<ZooKeeperSemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
     }
@@ -257,7 +279,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             if (existingData?.HolderId != holderId)
                 return false;
 
-            existingData.LastHeartbeat = DateTimeOffset.UtcNow;
+            existingData.LastHeartbeat = timeProvider.GetUtcNow();
             existingData.Metadata = new Dictionary<string, string>(metadata);
 
             string json = JsonSerializer.Serialize(existingData);
@@ -552,6 +574,8 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
 
             TimeSpan connectionTimeout = options.ConnectionTimeout;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            // The connect timeout waits for the network, not for lease time, so it uses real time and
+            // not the injected TimeProvider.
             timeoutCts.CancelAfter(connectionTimeout);
 
             try
@@ -628,8 +652,8 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         var holderData = new HolderData
         {
             HolderId = holderId,
-            AcquiredAt = DateTimeOffset.UtcNow,
-            LastHeartbeat = DateTimeOffset.UtcNow,
+            AcquiredAt = timeProvider.GetUtcNow(),
+            LastHeartbeat = timeProvider.GetUtcNow(),
             Metadata = new Dictionary<string, string>(metadata)
         };
 

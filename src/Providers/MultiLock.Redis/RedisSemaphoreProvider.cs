@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -26,6 +27,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
 {
     private readonly RedisSemaphoreOptions options;
     private readonly ILogger<RedisSemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly RedisConnection connection;
     private volatile bool isDisposed;
 
@@ -34,12 +36,32 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
     /// </summary>
     /// <param name="options">The Redis options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public RedisSemaphoreProvider(
         IOptions<RedisSemaphoreOptions> options,
         ILogger<RedisSemaphoreProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RedisSemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public RedisSemaphoreProvider(
+        IOptions<RedisSemaphoreOptions> options,
+        ILogger<RedisSemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -84,7 +106,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
             string fencingKey = GetFencingKey(semaphoreName);
-            double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            double now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
             double expiryTime = now - slotTimeout.TotalMilliseconds;
 
             // Lua script for atomic acquire operation:
@@ -145,7 +167,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
             var holderData = new HolderData
             {
                 HolderId = holderId,
-                AcquiredAt = DateTimeOffset.UtcNow,
+                AcquiredAt = timeProvider.GetUtcNow(),
                 Metadata = new Dictionary<string, string>(metadata)
             };
             string holderDataJson = JsonSerializer.Serialize(holderData);
@@ -229,7 +251,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
             IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
-            double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            double now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
 
             // Lua script to update heartbeat only if holder exists
             const string script = @"
@@ -286,7 +308,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
             string holdersKey = GetHoldersKey(semaphoreName);
 
             // Only count members whose score (last heartbeat as Unix milliseconds) is within the slot timeout.
-            double minScore = DateTimeOffset.UtcNow.Subtract(slotTimeout).ToUnixTimeMilliseconds();
+            double minScore = timeProvider.GetUtcNow().Subtract(slotTimeout).ToUnixTimeMilliseconds();
             long count = await database.SortedSetLengthAsync(holdersKey, minScore, double.PositiveInfinity);
             return (int)count;
         }

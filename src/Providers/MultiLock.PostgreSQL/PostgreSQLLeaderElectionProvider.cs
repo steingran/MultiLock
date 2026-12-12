@@ -11,6 +11,13 @@ namespace MultiLock.PostgreSQL;
 /// <summary>
 /// PostgreSQL implementation of the leader election provider.
 /// </summary>
+/// <remarks>
+/// <para>
+/// Lease times come from the database clock (<c>now()</c>), not from the clock of this process, so that
+/// participants on machines whose clocks differ agree on when a lease expires. For this reason the
+/// provider takes no <see cref="TimeProvider"/>.
+/// </para>
+/// </remarks>
 public sealed class PostgreSqlLeaderElectionProvider : ILeaderElectionProvider
 {
     private readonly PostgreSqlLeaderElectionOptions options;

@@ -224,21 +224,38 @@ public static class LeadershipAsyncEnumerableExtensions
     /// <param name="timeSpan">The time span for each buffer window.</param>
     /// <param name="cancellationToken">A token to cancel the enumeration.</param>
     /// <returns>An async enumerable that yields lists of buffered elements.</returns>
+    /// <remarks>The time window is measured with the system clock (<see cref="TimeProvider.System"/>).</remarks>
+    public static IAsyncEnumerable<IReadOnlyList<LeadershipChangedEventArgs>> Buffer(
+        this IAsyncEnumerable<LeadershipChangedEventArgs> source,
+        TimeSpan timeSpan,
+        CancellationToken cancellationToken = default)
+        => Buffer(source, timeSpan, TimeProvider.System, cancellationToken);
+
+    /// <summary>
+    /// Buffers leadership change events by time window.
+    /// </summary>
+    /// <param name="source">The source async enumerable.</param>
+    /// <param name="timeSpan">The time span for each buffer window.</param>
+    /// <param name="timeProvider">The clock that measures the time window.</param>
+    /// <param name="cancellationToken">A token to cancel the enumeration.</param>
+    /// <returns>An async enumerable that yields lists of buffered elements.</returns>
     public static async IAsyncEnumerable<IReadOnlyList<LeadershipChangedEventArgs>> Buffer(
         this IAsyncEnumerable<LeadershipChangedEventArgs> source,
         TimeSpan timeSpan,
+        TimeProvider timeProvider,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeSpan, TimeSpan.Zero);
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
         var buffer = new List<LeadershipChangedEventArgs>();
-        DateTime lastFlush = DateTime.UtcNow;
+        DateTimeOffset lastFlush = timeProvider.GetUtcNow();
 
         await foreach (LeadershipChangedEventArgs item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             buffer.Add(item);
-            DateTime now = DateTime.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
 
             if ((now - lastFlush) >= timeSpan)
             {
@@ -263,19 +280,37 @@ public static class LeadershipAsyncEnumerableExtensions
     /// <param name="timeSpan">The throttle time window.</param>
     /// <param name="cancellationToken">A token to cancel the enumeration.</param>
     /// <returns>An async enumerable that yields throttled events.</returns>
+    /// <remarks>The time window is measured with the system clock (<see cref="TimeProvider.System"/>).</remarks>
+    public static IAsyncEnumerable<LeadershipChangedEventArgs> Throttle(
+        this IAsyncEnumerable<LeadershipChangedEventArgs> source,
+        TimeSpan timeSpan,
+        CancellationToken cancellationToken = default)
+        => Throttle(source, timeSpan, TimeProvider.System, cancellationToken);
+
+    /// <summary>
+    /// Throttles the stream to emit at most one event per time window.
+    /// The first event in each window is emitted immediately, subsequent events are ignored until the next window.
+    /// </summary>
+    /// <param name="source">The source async enumerable.</param>
+    /// <param name="timeSpan">The throttle time window.</param>
+    /// <param name="timeProvider">The clock that measures the time window.</param>
+    /// <param name="cancellationToken">A token to cancel the enumeration.</param>
+    /// <returns>An async enumerable that yields throttled events.</returns>
     public static async IAsyncEnumerable<LeadershipChangedEventArgs> Throttle(
         this IAsyncEnumerable<LeadershipChangedEventArgs> source,
         TimeSpan timeSpan,
+        TimeProvider timeProvider,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeSpan, TimeSpan.Zero);
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
-        DateTime? lastEmitTime = null;
+        DateTimeOffset? lastEmitTime = null;
 
         await foreach (LeadershipChangedEventArgs item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            DateTime now = DateTime.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
 
             if (lastEmitTime == null || (now - lastEmitTime.Value) >= timeSpan)
             {
@@ -294,13 +329,32 @@ public static class LeadershipAsyncEnumerableExtensions
     /// <param name="timeSpan">The debounce time window.</param>
     /// <param name="cancellationToken">A token to cancel the enumeration.</param>
     /// <returns>An async enumerable that yields debounced events.</returns>
+    /// <remarks>The time window is measured with the system clock (<see cref="TimeProvider.System"/>).</remarks>
+    public static IAsyncEnumerable<LeadershipChangedEventArgs> Debounce(
+        this IAsyncEnumerable<LeadershipChangedEventArgs> source,
+        TimeSpan timeSpan,
+        CancellationToken cancellationToken = default)
+        => Debounce(source, timeSpan, TimeProvider.System, cancellationToken);
+
+    /// <summary>
+    /// Debounces the stream to emit an event only after a period of inactivity.
+    /// This is a simplified debounce that emits the last event after the specified time window of inactivity.
+    /// Note: This implementation uses a polling approach and may not be suitable for high-frequency streams.
+    /// </summary>
+    /// <param name="source">The source async enumerable.</param>
+    /// <param name="timeSpan">The debounce time window.</param>
+    /// <param name="timeProvider">The clock that measures the time window.</param>
+    /// <param name="cancellationToken">A token to cancel the enumeration.</param>
+    /// <returns>An async enumerable that yields debounced events.</returns>
     public static async IAsyncEnumerable<LeadershipChangedEventArgs> Debounce(
         this IAsyncEnumerable<LeadershipChangedEventArgs> source,
         TimeSpan timeSpan,
+        TimeProvider timeProvider,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeSpan, TimeSpan.Zero);
+        ArgumentNullException.ThrowIfNull(timeProvider);
 
         // For a proper debounce implementation with async enumerables, we need to use channels
         // This is a simplified version that groups events by time windows
@@ -311,7 +365,7 @@ public static class LeadershipAsyncEnumerableExtensions
             buffer.Add(item);
 
             // Simple approach: wait a bit and check if more events arrived
-            await Task.Delay(timeSpan, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(timeSpan, timeProvider, cancellationToken).ConfigureAwait(false);
 
             // If no new events arrived during the debounce window, emit the last event
             if (buffer.Count <= 0) continue;
