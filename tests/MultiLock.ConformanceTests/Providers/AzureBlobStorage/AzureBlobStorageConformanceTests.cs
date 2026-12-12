@@ -35,11 +35,11 @@ public sealed class AzureBlobStorageLeaderElectionConformanceTests(AzureBlobStor
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["LE-02"] = new("GetCurrentLeaderAsync creates an empty \"{}\" blob for an unknown group and returns a LeaderInfo with an empty LeaderId instead of null."),
-        ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader tries to acquire the blob lease again, gets 409 and returns false."),
-        ["LE-09"] = new("GetCurrentLeaderAsync and IsLeaderAsync read the blob without checking that its lease is active, so they report the leader after it released (or its lease expired)."),
-        ["LE-11"] = new("Same cause as LE-09: the released leader is still reported."),
-        ["LE-19"] = new("Catches the OperationCanceledException of a canceled call and throws LeaderElectionProviderException instead."),
+        ["LE-02"] = new("GetCurrentLeaderAsync creates an empty \"{}\" blob for an unknown group and returns a LeaderInfo with an empty LeaderId instead of null (issue #223)."),
+        ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader tries to acquire the blob lease again, gets 409 and returns false (issue #224)."),
+        ["LE-09"] = new("GetCurrentLeaderAsync and IsLeaderAsync read the blob without checking that its lease is active, so they report the leader after it released (or its lease expired) (issue #222)."),
+        ["LE-11"] = new("Same cause as LE-09: the released leader is still reported (issue #222)."),
+        ["LE-19"] = new("Catches the OperationCanceledException of a canceled call and throws LeaderElectionProviderException instead (issue #229)."),
     };
 
     // A blob lease lasts between 15 and 60 seconds; the lock timeout of the call is not used.

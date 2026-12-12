@@ -11,7 +11,7 @@ public sealed class InMemoryLeaderElectionConformanceTests : LeaderElectionConfo
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["LE-19"] = new("The provider completes synchronously and does not check the cancellation token."),
+        ["LE-19"] = new("The provider completes synchronously and does not check the cancellation token (issue #230)."),
     };
 
     private readonly InMemoryLeaderElectionProvider shared = new(TestLogging.For<InMemoryLeaderElectionProvider>());
@@ -31,7 +31,7 @@ public sealed class InMemorySemaphoreConformanceTests : FencingTokenSemaphoreCon
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["SEM-16"] = new("The provider completes synchronously and does not check the cancellation token."),
+        ["SEM-16"] = new("The provider completes synchronously and does not check the cancellation token (issue #230)."),
     };
 
     private readonly InMemorySemaphoreProvider shared = new(TestLogging.For<InMemorySemaphoreProvider>());

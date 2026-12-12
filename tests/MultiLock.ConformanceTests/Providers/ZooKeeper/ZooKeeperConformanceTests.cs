@@ -51,10 +51,10 @@ public sealed class ZooKeeperLeaderElectionConformanceTests(ZooKeeperBackend bac
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["LE-06"] = new("A second TryAcquireLeadershipAsync by the leader reuses its election node, so LeadershipAcquiredAt keeps the time the node was created."),
-        ["LE-15"] = new("TryAcquireLeadershipAsync sorts the election nodes by their full name (participant ID, then sequence) instead of by sequence number, so a participant whose ID sorts first becomes leader while another participant leads.", Strict: false),
-        ["LE-16"] = new("Same cause as LE-15: two participants can be leader at the same time.", Strict: false),
-        ["LE-18"] = new(ZooKeeperBackend.NoConnectionLossRetry, Strict: false),
+        ["LE-06"] = new("A second TryAcquireLeadershipAsync by the leader reuses its election node, so LeadershipAcquiredAt keeps the time the node was created (issue #220)."),
+        ["LE-15"] = new("TryAcquireLeadershipAsync sorts the election nodes by their full name (participant ID, then sequence) instead of by sequence number, so a participant whose ID sorts first becomes leader while another participant leads (issue #219).", Strict: false),
+        ["LE-16"] = new("Same cause as LE-15: two participants can be leader at the same time (issue #219).", Strict: false),
+        ["LE-18"] = new(ZooKeeperBackend.NoConnectionLossRetry + " (issue #231)", Strict: false),
     };
 
     protected override LeaseTiming Timing { get; } = new(ZooKeeperBackend.SessionTimeout, ZooKeeperBackend.SessionTimeout);
@@ -74,9 +74,9 @@ public sealed class ZooKeeperSemaphoreConformanceTests(ZooKeeperBackend backend)
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["SEM-03"] = new("IsHoldingAsync looks only at the nodes that this provider instance created, so another process never sees a holder."),
-        ["SEM-06"] = new("Same cause as SEM-03: IsHoldingAsync in another process reports false for a holder."),
-        ["SEM-15"] = new(ZooKeeperBackend.NoConnectionLossRetry, Strict: false),
+        ["SEM-03"] = new("IsHoldingAsync looks only at the nodes that this provider instance created, so another process never sees a holder (issue #221)."),
+        ["SEM-06"] = new("Same cause as SEM-03: IsHoldingAsync in another process reports false for a holder (issue #221)."),
+        ["SEM-15"] = new(ZooKeeperBackend.NoConnectionLossRetry + " (issue #231)", Strict: false),
     };
 
     protected override LeaseTiming Timing { get; } = new(ZooKeeperBackend.SessionTimeout, ZooKeeperBackend.SessionTimeout);

@@ -39,10 +39,10 @@ public sealed class ConsulLeaderElectionConformanceTests(ConsulBackend backend) 
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader creates a new session, which cannot lock the key that the first session holds, and returns false."),
-        ["LE-09"] = new("GetCurrentLeaderAsync and IsLeaderAsync read the key without checking that a session still locks it, so they report the leader after it released (or its session expired)."),
-        ["LE-11"] = new("Same cause as LE-09: the released leader is still reported."),
-        ["LE-19"] = new("Catches the OperationCanceledException of a canceled call and throws LeaderElectionProviderException instead."),
+        ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader creates a new session, which cannot lock the key that the first session holds, and returns false (issue #226)."),
+        ["LE-09"] = new("GetCurrentLeaderAsync and IsLeaderAsync read the key without checking that a session still locks it, so they report the leader after it released (or its session expired) (issue #225)."),
+        ["LE-11"] = new("Same cause as LE-09: the released leader is still reported (issue #225)."),
+        ["LE-19"] = new("Catches the OperationCanceledException of a canceled call and throws LeaderElectionProviderException instead (issue #229)."),
     };
 
     protected override LeaseTiming Timing { get; } = new(ConsulBackend.SessionTtl, ConsulBackend.ExpiryWindow);
@@ -64,7 +64,7 @@ public sealed class ConsulSemaphoreConformanceTests(ConsulBackend backend) : Fen
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["SEM-12"] = new("TryAcquireWithFencingTokenAsync writes the holder key first and rolls back when it then sees more than maxCount keys; when many contenders race for a free semaphore, every one of them can roll back and none gets a slot.", Strict: false),
+        ["SEM-12"] = new("TryAcquireWithFencingTokenAsync writes the holder key first and rolls back when it then sees more than maxCount keys; when many contenders race for a free semaphore, every one of them can roll back and none gets a slot (issue #227).", Strict: false),
     };
 
     protected override LeaseTiming Timing { get; } = new(ConsulBackend.SessionTtl, ConsulBackend.ExpiryWindow);
