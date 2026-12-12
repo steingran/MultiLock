@@ -4,6 +4,7 @@ using MultiLock.Extensions;
 using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 using Shouldly;
+using System.Threading.Channels;
 using Xunit;
 
 namespace MultiLock.Tests;
@@ -1045,15 +1046,18 @@ public class LeadershipExtensionMethodsTests
     }
 
     [Fact]
-    public async Task Debounce_ShouldDelayEvents()
+    public async Task Debounce_ShouldWaitAFullWindowOfInactivity()
     {
-        // Arrange
+        // Arrange: a source that stays open, so only the window can release the event.
+        // The event is written before the first read, so the operator starts the window synchronously.
         var clock = new FakeTimeProvider();
         LeadershipChangedEventArgs[] events = CreateEvents(1);
+        Channel<LeadershipChangedEventArgs> channel = Channel.CreateUnbounded<LeadershipChangedEventArgs>();
+        channel.Writer.TryWrite(events[0]).ShouldBeTrue();
         await using IAsyncEnumerator<LeadershipChangedEventArgs> debounced =
-            EventsAt(clock, (TimeSpan.Zero, events[0])).Debounce(Window, clock).GetAsyncEnumerator();
+            channel.Reader.ReadAllAsync().Debounce(Window, clock).GetAsyncEnumerator();
 
-        // Act: MoveNextAsync reads the event and starts the wait on the clock before it returns.
+        // Act
         Task<bool> next = debounced.MoveNextAsync().AsTask();
         clock.Advance(Window - TimeSpan.FromTicks(1));
 
@@ -1062,34 +1066,117 @@ public class LeadershipExtensionMethodsTests
         clock.Advance(TimeSpan.FromTicks(1));
         (await next.WaitAsync(TestHelpers.FakeClockWaitTimeout)).ShouldBeTrue();
         debounced.Current.ShouldBeSameAs(events[0]);
-        (await debounced.MoveNextAsync()).ShouldBeFalse();
+
+        channel.Writer.Complete();
+        (await debounced.MoveNextAsync().AsTask().WaitAsync(TestHelpers.FakeClockWaitTimeout)).ShouldBeFalse();
     }
 
     [Fact]
-    public async Task Debounce_WithSeveralEvents_DelaysEachEvent()
+    public async Task Debounce_WithTwoEventsWithinWindow_EmitsOnlyTheSecond()
     {
-        // Arrange: two events that arrive together.
+        // Arrange
         var clock = new FakeTimeProvider();
-        LeadershipChangedEventArgs[] events = CreateEvents(2);
-        await using IAsyncEnumerator<LeadershipChangedEventArgs> debounced = EventsAt(
-                clock,
-                (TimeSpan.Zero, events[0]),
-                (TimeSpan.Zero, events[1]))
-            .Debounce(Window, clock)
-            .GetAsyncEnumerator();
+        LeadershipChangedEventArgs[] events = CreateEvents(3);
 
-        // Act and assert: the operator waits one window after each event, and then gives that event.
-        // It does not drop an event that a later event follows within the window.
-        foreach (LeadershipChangedEventArgs expected in events)
+        // Act: the second event arrives inside the first event's window, so it replaces the first.
+        // The third event arrives a full window after the second, so the second is emitted.
+        var emitted = new List<LeadershipChangedEventArgs>();
+        await foreach (LeadershipChangedEventArgs e in EventsAt(
+                           clock,
+                           (TimeSpan.Zero, events[0]),
+                           (Window - TimeSpan.FromTicks(1), events[1]),
+                           (Window * 3, events[2]))
+                       .Debounce(Window, clock))
         {
-            Task<bool> next = debounced.MoveNextAsync().AsTask();
-            next.IsCompleted.ShouldBeFalse();
-            clock.Advance(Window);
-            (await next.WaitAsync(TestHelpers.FakeClockWaitTimeout)).ShouldBeTrue();
-            debounced.Current.ShouldBeSameAs(expected);
+            emitted.Add(e);
         }
 
-        (await debounced.MoveNextAsync()).ShouldBeFalse();
+        // Assert
+        emitted.ShouldBe([events[1], events[2]]);
+    }
+
+    [Fact]
+    public async Task Debounce_WithEventsFurtherApartThanWindow_EmitsEachEvent()
+    {
+        // Arrange
+        var clock = new FakeTimeProvider();
+        LeadershipChangedEventArgs[] events = CreateEvents(3);
+
+        // Act
+        var emitted = new List<LeadershipChangedEventArgs>();
+        await foreach (LeadershipChangedEventArgs e in EventsAt(
+                           clock,
+                           (TimeSpan.Zero, events[0]),
+                           (Window + TimeSpan.FromMilliseconds(50), events[1]),
+                           (Window * 3, events[2]))
+                       .Debounce(Window, clock))
+        {
+            emitted.Add(e);
+        }
+
+        // Assert
+        emitted.ShouldBe(events);
+    }
+
+    [Fact]
+    public async Task Debounce_WhenSourceEnds_EmitsThePendingEvent()
+    {
+        // Arrange
+        var clock = new FakeTimeProvider();
+        DateTimeOffset start = clock.GetUtcNow();
+        LeadershipChangedEventArgs[] events = CreateEvents(2);
+
+        // Act: the source ends inside the window of its last event.
+        var emitted = new List<LeadershipChangedEventArgs>();
+        await foreach (LeadershipChangedEventArgs e in EventsAt(
+                           clock,
+                           (TimeSpan.Zero, events[0]),
+                           (TimeSpan.FromMilliseconds(50), events[1]))
+                       .Debounce(Window, clock))
+        {
+            emitted.Add(e);
+        }
+
+        // Assert: the last event comes out when the source ends, without waiting for the window.
+        emitted.ShouldBe([events[1]]);
+        clock.GetUtcNow().ShouldBe(start + TimeSpan.FromMilliseconds(50));
+    }
+
+    [Fact]
+    public async Task Debounce_WhenCancelledWhileWaiting_Throws()
+    {
+        // Arrange
+        var clock = new FakeTimeProvider();
+        Channel<LeadershipChangedEventArgs> channel = Channel.CreateUnbounded<LeadershipChangedEventArgs>();
+        channel.Writer.TryWrite(CreateEvents(1)[0]).ShouldBeTrue();
+        using var cts = new CancellationTokenSource();
+        await using IAsyncEnumerator<LeadershipChangedEventArgs> debounced =
+            channel.Reader.ReadAllAsync().Debounce(Window, clock, cts.Token).GetAsyncEnumerator();
+        Task<bool> next = debounced.MoveNextAsync().AsTask();
+
+        // Act
+        await cts.CancelAsync();
+
+        // Assert
+        await Should.ThrowAsync<OperationCanceledException>(next.WaitAsync(TestHelpers.FakeClockWaitTimeout));
+    }
+
+    [Fact]
+    public async Task Debounce_WhenConsumerStopsWhileSourceReadIsPending_DisposesCleanly()
+    {
+        // Arrange: a source that stays open, so a read is still in flight after the event comes out.
+        var clock = new FakeTimeProvider();
+        LeadershipChangedEventArgs[] events = CreateEvents(1);
+        Channel<LeadershipChangedEventArgs> channel = Channel.CreateUnbounded<LeadershipChangedEventArgs>();
+        channel.Writer.TryWrite(events[0]).ShouldBeTrue();
+        IAsyncEnumerator<LeadershipChangedEventArgs> debounced =
+            channel.Reader.ReadAllAsync().Debounce(Window, clock).GetAsyncEnumerator();
+        Task<bool> next = debounced.MoveNextAsync().AsTask();
+        clock.Advance(Window);
+        (await next.WaitAsync(TestHelpers.FakeClockWaitTimeout)).ShouldBeTrue();
+
+        // Act and assert: disposing stops the pending read instead of hanging or throwing.
+        await debounced.DisposeAsync().AsTask().WaitAsync(TestHelpers.FakeClockWaitTimeout);
     }
 
     /// <summary>

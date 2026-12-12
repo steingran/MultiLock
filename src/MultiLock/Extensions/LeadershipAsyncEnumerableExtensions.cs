@@ -321,9 +321,9 @@ public static class LeadershipAsyncEnumerableExtensions
     }
 
     /// <summary>
-    /// Debounces the stream to emit an event only after a period of inactivity.
-    /// This is a simplified debounce that emits the last event after the specified time window of inactivity.
-    /// Note: This implementation uses a polling approach and may not be suitable for high-frequency streams.
+    /// Debounces the stream: emits an event only when the time window passes with no newer event.
+    /// An event that a newer event follows within the window is dropped, and the window starts again
+    /// from the newer event. When the source ends, the pending event (if any) is emitted at once.
     /// </summary>
     /// <param name="source">The source async enumerable.</param>
     /// <param name="timeSpan">The debounce time window.</param>
@@ -337,9 +337,9 @@ public static class LeadershipAsyncEnumerableExtensions
         => Debounce(source, timeSpan, TimeProvider.System, cancellationToken);
 
     /// <summary>
-    /// Debounces the stream to emit an event only after a period of inactivity.
-    /// This is a simplified debounce that emits the last event after the specified time window of inactivity.
-    /// Note: This implementation uses a polling approach and may not be suitable for high-frequency streams.
+    /// Debounces the stream: emits an event only when the time window passes with no newer event.
+    /// An event that a newer event follows within the window is dropped, and the window starts again
+    /// from the newer event. When the source ends, the pending event (if any) is emitted at once.
     /// </summary>
     /// <param name="source">The source async enumerable.</param>
     /// <param name="timeSpan">The debounce time window.</param>
@@ -356,27 +356,79 @@ public static class LeadershipAsyncEnumerableExtensions
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeSpan, TimeSpan.Zero);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
-        // For a proper debounce implementation with async enumerables, we need to use channels
-        // This is a simplified version that groups events by time windows
-        var buffer = new List<LeadershipChangedEventArgs>();
+        using var sourceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        IAsyncEnumerator<LeadershipChangedEventArgs> enumerator = source.GetAsyncEnumerator(sourceCts.Token);
+        Task<bool>? pendingRead = null;
+        CancellationTokenSource? windowCts = null;
 
-        await foreach (LeadershipChangedEventArgs item in source.WithCancellation(cancellationToken).ConfigureAwait(false))
+        try
         {
-            buffer.Add(item);
+            if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
+                yield break;
 
-            // Simple approach: wait a bit and check if more events arrived
-            await Task.Delay(timeSpan, timeProvider, cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                LeadershipChangedEventArgs latest = enumerator.Current;
 
-            // If no new events arrived during the debounce window, emit the last event
-            if (buffer.Count <= 0) continue;
+                // Start the window before the next read, so that a source that moves the clock while it
+                // produces the next event cannot make that event look like it arrived inside the window.
+                windowCts?.Dispose();
+                windowCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                Task window = Task.Delay(timeSpan, timeProvider, windowCts.Token);
+                pendingRead = enumerator.MoveNextAsync().AsTask();
 
-            yield return buffer[^1]; // Return the last event
-            buffer.Clear();
+                await Task.WhenAny(pendingRead, window).ConfigureAwait(false);
+
+                // Check the window first: when both are complete, the window ended before the next event.
+                if (window.IsCompleted)
+                {
+                    await window.ConfigureAwait(false); // Throws if the caller cancelled.
+                    yield return latest;
+
+                    bool hasNext = await pendingRead.ConfigureAwait(false);
+                    pendingRead = null;
+                    if (!hasNext)
+                        yield break;
+
+                    continue;
+                }
+
+                // A newer event, or the end of the source, came before the window ended.
+                bool hasMore = await pendingRead.ConfigureAwait(false);
+                pendingRead = null;
+                await windowCts.CancelAsync().ConfigureAwait(false);
+
+                if (!hasMore)
+                {
+                    yield return latest;
+                    yield break;
+                }
+            }
         }
+        finally
+        {
+            if (windowCts is not null)
+            {
+                await windowCts.CancelAsync().ConfigureAwait(false);
+                windowCts.Dispose();
+            }
 
-        // Emit last buffered event if any
-        if (buffer.Count > 0)
-            yield return buffer[^1];
+            // An async iterator cannot be disposed while a read is in flight, so stop the read first.
+            if (pendingRead is not null)
+            {
+                await sourceCts.CancelAsync().ConfigureAwait(false);
+                try
+                {
+                    await pendingRead.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // The read was abandoned; its outcome no longer matters.
+                }
+            }
+
+            await enumerator.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>
