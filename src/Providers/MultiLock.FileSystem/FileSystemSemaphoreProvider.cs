@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -23,6 +24,7 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
 
     private readonly FileSystemSemaphoreOptions options;
     private readonly ILogger<FileSystemSemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly object fileLock = new();
     private volatile bool isInitialized;
@@ -33,12 +35,32 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
     /// </summary>
     /// <param name="options">The file system options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public FileSystemSemaphoreProvider(
         IOptions<FileSystemSemaphoreOptions> options,
         ILogger<FileSystemSemaphoreProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="FileSystemSemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public FileSystemSemaphoreProvider(
+        IOptions<FileSystemSemaphoreOptions> options,
+        ILogger<FileSystemSemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
     }
@@ -87,7 +109,7 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
             string lockFilePath = Path.Combine(semaphoreDir, LockFileName);
             await using FileStream lockFile = await AcquireLockFileAsync(lockFilePath, cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
             DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
             // Clean up expired holders
@@ -149,6 +171,8 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
 
     // Polls until the per-semaphore OS lock file can be opened exclusively (FileShare.None).
     // This provides cross-process mutual exclusion for the count-and-acquire critical section.
+    // The retry delay waits for the file system, not for lease time, so it uses real time and not the
+    // injected TimeProvider. A fake clock in a test must not stall file I/O.
     private static async Task<FileStream> AcquireLockFileAsync(string lockFilePath, CancellationToken cancellationToken)
     {
         while (true)
@@ -257,7 +281,7 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
             if (holder == null)
                 return false;
 
-            holder.LastHeartbeat = DateTimeOffset.UtcNow;
+            holder.LastHeartbeat = timeProvider.GetUtcNow();
             holder.Metadata = new Dictionary<string, string>(metadata);
             WriteHolderFile(holderFilePath, holder);
 
@@ -295,7 +319,7 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
                 if (!Directory.Exists(semaphoreDir))
                     return 0;
 
-                DateTimeOffset expiryTime = DateTimeOffset.UtcNow.Subtract(slotTimeout);
+                DateTimeOffset expiryTime = timeProvider.GetUtcNow().Subtract(slotTimeout);
                 return CountActiveHolders(semaphoreDir, expiryTime);
             }
         }

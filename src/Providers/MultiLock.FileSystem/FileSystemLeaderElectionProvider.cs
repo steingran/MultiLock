@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -26,6 +27,9 @@ namespace MultiLock.FileSystem;
 /// </remarks>
 public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 {
+    // The retry delays and the operation-lock deadline below wait for the file system, not for lease time,
+    // so they use real time and not the injected TimeProvider. A fake clock in a test must not stall file I/O.
+
     // How long to keep trying to delete a locked leader file on release: 10 attempts, 25 ms apart.
     private const int DeleteAttempts = 10;
     private static readonly TimeSpan DeleteRetryDelay = TimeSpan.FromMilliseconds(25);
@@ -47,6 +51,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
 
     private readonly FileSystemLeaderElectionOptions options;
     private readonly ILogger<FileSystemLeaderElectionProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private volatile bool isInitialized;
     private volatile bool isDisposed;
@@ -81,12 +86,32 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
     /// </summary>
     /// <param name="options">The file system options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public FileSystemLeaderElectionProvider(
         IOptions<FileSystemLeaderElectionOptions> options,
         ILogger<FileSystemLeaderElectionProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="FileSystemLeaderElectionProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public FileSystemLeaderElectionProvider(
+        IOptions<FileSystemLeaderElectionOptions> options,
+        ILogger<FileSystemLeaderElectionProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
     }
@@ -115,7 +140,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
             // on every election tick, and most of the time another leader is alive. They must not
             // slow down the leader, which needs the operation lock to send its heartbeat.
             LeaderFileContent? existingLeader = await ReadLeaderFileForAcquireAsync(filePath, electionGroup, cancellationToken);
-            if (IsHeldByAnother(existingLeader, participantId, DateTimeOffset.UtcNow.Subtract(lockTimeout)))
+            if (IsHeldByAnother(existingLeader, participantId, timeProvider.GetUtcNow().Subtract(lockTimeout)))
             {
                 logger.LogDebug("Leadership acquisition failed for participant {ParticipantId} in group {ElectionGroup}. Current leader: {CurrentLeader}",
                     participantId, electionGroup, existingLeader!.LeaderId);
@@ -126,7 +151,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
             // decision and the write must be one step that no other participant can come between.
             await using FileStream operationLock = await AcquireOperationLockAsync(filePath, cancellationToken);
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
             existingLeader = await ReadLeaderFileForAcquireAsync(filePath, electionGroup, cancellationToken);
             if (IsHeldByAnother(existingLeader, participantId, now.Subtract(lockTimeout)))
             {
@@ -268,7 +293,7 @@ public sealed class FileSystemLeaderElectionProvider : ILeaderElectionProvider
                 return false;
 
             // Update heartbeat
-            leader.LastHeartbeat = DateTimeOffset.UtcNow;
+            leader.LastHeartbeat = timeProvider.GetUtcNow();
             leader.Metadata = new Dictionary<string, string>(metadata);
 
             await WriteLeaderFileAsync(filePath, leader, cancellationToken);

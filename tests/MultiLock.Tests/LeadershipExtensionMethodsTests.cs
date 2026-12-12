@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using MultiLock.Extensions;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 using Shouldly;
 using Xunit;
@@ -392,172 +393,6 @@ public class LeadershipExtensionMethodsTests
         // Cleanup
         await cts.CancelAsync();
         try { await eventTask; } catch (OperationCanceledException) { }
-        await services.DisposeAsync();
-    }
-
-    [Fact]
-    public async Task BufferByTime_ShouldGroupEventsByTimeWindow()
-    {
-        // Arrange
-        ServiceProvider services = TestHelpers.CreateLeaderElectionService("test-participant");
-        var service = (LeaderElectionService)services.GetRequiredService<ILeaderElectionService>();
-        var buffers = new List<IReadOnlyList<LeadershipChangedEventArgs>>();
-        object buffersLock = new();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var subscriberRegistered = new TaskCompletionSource();
-
-        // Act - Start listening BEFORE starting service
-        CancellationToken cancellationToken = cts.Token;
-        var eventTask = Task.Run(async () =>
-        {
-            await foreach (IReadOnlyList<LeadershipChangedEventArgs> buffer in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered)
-                .Buffer(TimeSpan.FromMilliseconds(200), cancellationToken))
-            {
-                lock (buffersLock)
-                {
-                    buffers.Add(buffer);
-                }
-
-                // Break after we get at least one buffer with events
-                bool shouldBreak;
-                lock (buffersLock)
-                {
-                    shouldBreak = buffers.Any(b => b.Count > 0);
-                }
-                if (shouldBreak)
-                    break;
-            }
-        }, cancellationToken);
-
-        // Wait for the subscriber to be registered (no race condition)
-        await subscriberRegistered.Task;
-
-        await service.StartAsync(cts.Token);
-        await service.WaitForLeadershipAsync(cts.Token);
-
-        // Wait for the buffer time window to complete (200ms)
-        await Task.Delay(TimeSpan.FromMilliseconds(250), cts.Token);
-
-        // Stop the service to trigger a "leadership lost" event, which will cause the buffer to flush
-        // ReSharper disable once MethodSupportsCancellation
-        await service.StopAsync();
-
-        // Wait for the buffer to be emitted
-        await TestHelpers.WaitForConditionAsync(() => buffers.Any(b => b.Count > 0), TimeSpan.FromSeconds(5), cts.Token, buffersLock);
-
-        // Assert - time-based buffering should have captured at least one buffer with events
-        buffers.Count.ShouldBeGreaterThanOrEqualTo(1);
-        buffers.SelectMany(b => b).Count().ShouldBeGreaterThanOrEqualTo(1);
-
-        // Cleanup
-        await cts.CancelAsync();
-        try { await eventTask; } catch (OperationCanceledException) { }
-        await services.DisposeAsync();
-    }
-
-    [Fact]
-    public async Task Throttle_ShouldLimitEventRate()
-    {
-        // Arrange
-        ServiceProvider services = TestHelpers.CreateLeaderElectionService("test-participant");
-        var service = (LeaderElectionService)services.GetRequiredService<ILeaderElectionService>();
-        var events = new List<LeadershipChangedEventArgs>();
-        object eventsLock = new();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var subscriberRegistered = new TaskCompletionSource();
-
-        // Act - Start listening BEFORE starting service
-        CancellationToken cancellationToken = cts.Token;
-        var eventTask = Task.Run(async () =>
-        {
-            await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered)
-                .Throttle(TimeSpan.FromMilliseconds(200), cancellationToken)
-                .Take(2, cancellationToken))
-            {
-                lock (eventsLock)
-                {
-                    events.Add(e);
-                }
-            }
-        }, cancellationToken);
-
-        // Wait for the subscriber to be registered (no race condition)
-        await subscriberRegistered.Task;
-
-        await service.StartAsync(cts.Token);
-        await service.WaitForLeadershipAsync(cts.Token);
-        await service.StopAsync(cts.Token);
-
-        // Wait for throttle delay and event processing
-        await Task.Delay(TimeSpan.FromMilliseconds(250), cts.Token);
-        await TestHelpers.WaitForConditionAsync(() => events.Count >= 1, TimeSpan.FromSeconds(5), cts.Token, eventsLock);
-
-        // Cleanup - Cancel and wait for event task to complete before asserting
-        await cts.CancelAsync();
-        try { await eventTask; } catch (OperationCanceledException) { /* Expected during test cleanup; safe to ignore. */ }
-
-        // Assert - Take snapshot of events while holding lock to ensure thread-safety
-        LeadershipChangedEventArgs[] eventSnapshot;
-        lock (eventsLock)
-        {
-            eventSnapshot = events.ToArray();
-        }
-        eventSnapshot.Length.ShouldBeGreaterThanOrEqualTo(1);
-
-        await services.DisposeAsync();
-    }
-
-    [Fact]
-    public async Task Debounce_ShouldDelayEvents()
-    {
-        // Arrange
-        ServiceProvider services = TestHelpers.CreateLeaderElectionService("test-participant");
-        var service = (LeaderElectionService)services.GetRequiredService<ILeaderElectionService>();
-        var events = new List<LeadershipChangedEventArgs>();
-        object eventsLock = new();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var subscriberRegistered = new TaskCompletionSource();
-
-        // Act - Start listening BEFORE starting service
-        CancellationToken cancellationToken = cts.Token;
-        var eventTask = Task.Run(async () =>
-        {
-            await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered)
-                .Debounce(TimeSpan.FromMilliseconds(100), cancellationToken)
-                .Take(2, cancellationToken))
-            {
-                lock (eventsLock)
-                {
-                    events.Add(e);
-                }
-            }
-        }, cancellationToken);
-
-        // Wait for the subscriber to be registered (no race condition)
-        await subscriberRegistered.Task;
-
-        await service.StartAsync(cts.Token);
-        await service.WaitForLeadershipAsync(cts.Token);
-        await service.StopAsync(cts.Token);
-
-        // Wait for debounce delay and event processing - debounce needs time to process events
-        // The debounce waits 100ms after each event, so we need significant time for 2 events
-        // plus the time for the stream to complete after the service stops
-        await Task.Delay(TimeSpan.FromMilliseconds(500), cts.Token);
-        await TestHelpers.WaitForConditionAsync(() => events.Count >= 1, TimeSpan.FromSeconds(10), cts.Token, eventsLock);
-
-        // Cleanup - Cancel and wait for event task to complete before asserting
-        await cts.CancelAsync();
-        try { await eventTask; } catch (OperationCanceledException) { /* Expected during test cleanup; safe to ignore. */ }
-
-        // Assert - Take snapshot of events while holding lock to ensure thread-safety
-        LeadershipChangedEventArgs[] eventSnapshot;
-        lock (eventsLock)
-        {
-            eventSnapshot = events.ToArray();
-        }
-        eventSnapshot.Length.ShouldBeGreaterThanOrEqualTo(1);
-
         await services.DisposeAsync();
     }
 
@@ -1153,115 +988,133 @@ public class LeadershipExtensionMethodsTests
         await services.DisposeAsync();
     }
 
+    // The time-window operators below run on a fake clock. Their source is EventsAt, which moves the clock
+    // to the time of each event before it yields the event, so the test decides when each event arrives.
+
+    private static readonly TimeSpan Window = TimeSpan.FromMilliseconds(200);
+
     [Fact]
-    public async Task Debounce_WithMultipleRapidEvents_ShouldEmitOnlyLastEvent()
+    public async Task BufferByTime_ShouldGroupEventsByTimeWindow()
     {
         // Arrange
-        ServiceProvider services = TestHelpers.CreateLeaderElectionService("test-participant");
-        var service = (LeaderElectionService)services.GetRequiredService<ILeaderElectionService>();
-        var events = new List<LeadershipChangedEventArgs>();
-        object eventsLock = new();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var subscriberRegistered = new TaskCompletionSource();
+        var clock = new FakeTimeProvider();
+        LeadershipChangedEventArgs[] events = CreateEvents(4);
 
-        // Act - Start listening BEFORE starting service
-        CancellationToken cancellationToken = cts.Token;
-        var eventTask = Task.Run(async () =>
+        // Act: the third event arrives when the window has passed, so the first buffer closes with it.
+        // The fourth event is in the next window, which the end of the stream closes.
+        var buffers = new List<IReadOnlyList<LeadershipChangedEventArgs>>();
+        await foreach (IReadOnlyList<LeadershipChangedEventArgs> buffer in EventsAt(
+                           clock,
+                           (TimeSpan.Zero, events[0]),
+                           (TimeSpan.FromMilliseconds(100), events[1]),
+                           (Window, events[2]),
+                           (Window + TimeSpan.FromMilliseconds(50), events[3]))
+                       .Buffer(Window, clock))
         {
-            await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered)
-                .Debounce(TimeSpan.FromMilliseconds(200), cancellationToken))
-            {
-                lock (eventsLock)
-                {
-                    events.Add(e);
-                }
-                if (events.Count >= 2)
-                    break;
-            }
-        }, cancellationToken);
-
-        // Wait for the subscriber to be registered (no race condition)
-        await subscriberRegistered.Task;
-
-        // Simulate rapid events by starting and stopping quickly
-        await service.StartAsync(cts.Token);
-        await service.WaitForLeadershipAsync(cts.Token);
-        await service.StopAsync(cts.Token);
-
-        // Wait for debounce to process
-        await Task.Delay(TimeSpan.FromMilliseconds(500), cts.Token);
-        await TestHelpers.WaitForConditionAsync(() => events.Count >= 1, TimeSpan.FromSeconds(10), cts.Token, eventsLock);
-
-        // Cleanup - Cancel and wait for event task to complete before asserting
-        await cts.CancelAsync();
-        try { await eventTask; } catch (OperationCanceledException) { /* Expected during test cleanup; safe to ignore. */ }
-
-        // Assert - Debounce should have emitted events
-        LeadershipChangedEventArgs[] eventSnapshot;
-        lock (eventsLock)
-        {
-            eventSnapshot = events.ToArray();
+            buffers.Add(buffer.ToArray());
         }
-        eventSnapshot.Length.ShouldBeGreaterThanOrEqualTo(1);
 
-        await services.DisposeAsync();
+        // Assert
+        buffers.Count.ShouldBe(2);
+        buffers[0].ShouldBe([events[0], events[1], events[2]]);
+        buffers[1].ShouldBe([events[3]]);
     }
 
     [Fact]
-    public async Task Debounce_WithSpacedEvents_ShouldEmitEachEvent()
+    public async Task Throttle_ShouldLimitEventRate()
     {
         // Arrange
-        ServiceProvider services = TestHelpers.CreateLeaderElectionService("test-participant");
-        var service = (LeaderElectionService)services.GetRequiredService<ILeaderElectionService>();
-        var events = new List<LeadershipChangedEventArgs>();
-        object eventsLock = new();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var subscriberRegistered = new TaskCompletionSource();
+        var clock = new FakeTimeProvider();
+        LeadershipChangedEventArgs[] events = CreateEvents(4);
 
-        // Act - Start listening BEFORE starting service
-        CancellationToken cancellationToken = cts.Token;
-        var eventTask = Task.Run(async () =>
+        // Act: an event passes when the window since the last event that passed is over.
+        var passed = new List<LeadershipChangedEventArgs>();
+        await foreach (LeadershipChangedEventArgs e in EventsAt(
+                           clock,
+                           (TimeSpan.Zero, events[0]),
+                           (Window - TimeSpan.FromTicks(1), events[1]),
+                           (Window, events[2]),
+                           (Window + TimeSpan.FromMilliseconds(50), events[3]))
+                       .Throttle(Window, clock))
         {
-            await foreach (LeadershipChangedEventArgs e in service.GetLeadershipChangesAsyncCore(cancellationToken, subscriberRegistered)
-                .Debounce(TimeSpan.FromMilliseconds(100), cancellationToken))
-            {
-                lock (eventsLock)
-                {
-                    events.Add(e);
-                }
-                if (events.Count >= 2)
-                    break;
-            }
-        }, cancellationToken);
-
-        // Wait for the subscriber to be registered (no race condition)
-        await subscriberRegistered.Task;
-
-        // Simulate spaced events - start, wait, stop
-        await service.StartAsync(cts.Token);
-        await service.WaitForLeadershipAsync(cts.Token);
-
-        // Wait longer than debounce period between events
-        await Task.Delay(TimeSpan.FromMilliseconds(300), cts.Token);
-
-        await service.StopAsync(cts.Token);
-
-        // Wait for debounce to process
-        await Task.Delay(TimeSpan.FromMilliseconds(500), cts.Token);
-        await TestHelpers.WaitForConditionAsync(() => events.Count >= 1, TimeSpan.FromSeconds(10), cts.Token, eventsLock);
-
-        // Cleanup - Cancel and wait for event task to complete before asserting
-        await cts.CancelAsync();
-        try { await eventTask; } catch (OperationCanceledException) { /* Expected during test cleanup; safe to ignore. */ }
-
-        // Assert - Spaced events should be emitted separately
-        LeadershipChangedEventArgs[] eventSnapshot;
-        lock (eventsLock)
-        {
-            eventSnapshot = events.ToArray();
+            passed.Add(e);
         }
-        eventSnapshot.Length.ShouldBeGreaterThanOrEqualTo(1);
 
-        await services.DisposeAsync();
+        // Assert
+        passed.ShouldBe([events[0], events[2]]);
+    }
+
+    [Fact]
+    public async Task Debounce_ShouldDelayEvents()
+    {
+        // Arrange
+        var clock = new FakeTimeProvider();
+        LeadershipChangedEventArgs[] events = CreateEvents(1);
+        await using IAsyncEnumerator<LeadershipChangedEventArgs> debounced =
+            EventsAt(clock, (TimeSpan.Zero, events[0])).Debounce(Window, clock).GetAsyncEnumerator();
+
+        // Act: MoveNextAsync reads the event and starts the wait on the clock before it returns.
+        Task<bool> next = debounced.MoveNextAsync().AsTask();
+        clock.Advance(Window - TimeSpan.FromTicks(1));
+
+        // Assert: the event comes out when the window is over, and not before.
+        next.IsCompleted.ShouldBeFalse();
+        clock.Advance(TimeSpan.FromTicks(1));
+        (await next.WaitAsync(TestHelpers.FakeClockWaitTimeout)).ShouldBeTrue();
+        debounced.Current.ShouldBeSameAs(events[0]);
+        (await debounced.MoveNextAsync()).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Debounce_WithSeveralEvents_DelaysEachEvent()
+    {
+        // Arrange: two events that arrive together.
+        var clock = new FakeTimeProvider();
+        LeadershipChangedEventArgs[] events = CreateEvents(2);
+        await using IAsyncEnumerator<LeadershipChangedEventArgs> debounced = EventsAt(
+                clock,
+                (TimeSpan.Zero, events[0]),
+                (TimeSpan.Zero, events[1]))
+            .Debounce(Window, clock)
+            .GetAsyncEnumerator();
+
+        // Act and assert: the operator waits one window after each event, and then gives that event.
+        // It does not drop an event that a later event follows within the window.
+        foreach (LeadershipChangedEventArgs expected in events)
+        {
+            Task<bool> next = debounced.MoveNextAsync().AsTask();
+            next.IsCompleted.ShouldBeFalse();
+            clock.Advance(Window);
+            (await next.WaitAsync(TestHelpers.FakeClockWaitTimeout)).ShouldBeTrue();
+            debounced.Current.ShouldBeSameAs(expected);
+        }
+
+        (await debounced.MoveNextAsync()).ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Creates events that are different instances, so that a test can tell them apart.
+    /// </summary>
+    private static LeadershipChangedEventArgs[] CreateEvents(int count) =>
+        Enumerable.Range(0, count)
+            .Select(_ => new LeadershipChangedEventArgs(LeadershipStatus.NoLeader(), LeadershipStatus.Follower()))
+            .ToArray();
+
+    /// <summary>
+    /// Yields each event when the clock has moved to its time, measured from the clock's time when the
+    /// enumeration starts. Moving the clock is synchronous, so each event reaches the operator at that time.
+    /// </summary>
+    private static async IAsyncEnumerable<LeadershipChangedEventArgs> EventsAt(
+        FakeTimeProvider clock,
+        params (TimeSpan At, LeadershipChangedEventArgs Event)[] events)
+    {
+        await Task.CompletedTask;
+        DateTimeOffset start = clock.GetUtcNow();
+        foreach ((TimeSpan at, LeadershipChangedEventArgs e) in events)
+        {
+            if (start + at > clock.GetUtcNow())
+                clock.SetUtcNow(start + at);
+            yield return e;
+        }
     }
 }

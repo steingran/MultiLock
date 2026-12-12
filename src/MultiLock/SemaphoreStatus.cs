@@ -52,7 +52,7 @@ public sealed record SemaphoreStatus(
     /// <param name="maxCount">The maximum number of holders.</param>
     /// <returns>A new <see cref="SemaphoreStatus"/> instance.</returns>
     public static SemaphoreStatus Holding(int currentCount, int maxCount) =>
-        new(true, currentCount, maxCount, DateTimeOffset.UtcNow, null);
+        Holding(currentCount, maxCount, fencingToken: null, TimeProvider.System.GetUtcNow());
 
     /// <summary>
     /// Creates a status indicating the participant is holding a slot that has a fencing token.
@@ -64,7 +64,14 @@ public sealed record SemaphoreStatus(
     /// </param>
     /// <returns>A new <see cref="SemaphoreStatus"/> instance.</returns>
     public static SemaphoreStatus Holding(int currentCount, int maxCount, long? fencingToken) =>
-        new(true, currentCount, maxCount, DateTimeOffset.UtcNow, null) { FencingToken = fencingToken };
+        Holding(currentCount, maxCount, fencingToken, TimeProvider.System.GetUtcNow());
+
+    /// <summary>
+    /// Creates a status indicating the participant is holding a slot, with the time of the attempt taken
+    /// from the clock of the service.
+    /// </summary>
+    internal static SemaphoreStatus Holding(int currentCount, int maxCount, long? fencingToken, DateTimeOffset now) =>
+        new(true, currentCount, maxCount, now, null) { FencingToken = fencingToken };
 
     /// <summary>
     /// Creates a status indicating the participant is waiting for a slot.
@@ -74,7 +81,14 @@ public sealed record SemaphoreStatus(
     /// <param name="nextAttempt">The scheduled time for the next acquisition attempt.</param>
     /// <returns>A new <see cref="SemaphoreStatus"/> instance.</returns>
     public static SemaphoreStatus Waiting(int currentCount, int maxCount, DateTimeOffset? nextAttempt) =>
-        new(false, currentCount, maxCount, DateTimeOffset.UtcNow, nextAttempt);
+        Waiting(currentCount, maxCount, nextAttempt, TimeProvider.System.GetUtcNow());
+
+    /// <summary>
+    /// Creates a status indicating the participant is waiting for a slot, with the time of the attempt taken
+    /// from the clock of the service.
+    /// </summary>
+    internal static SemaphoreStatus Waiting(int currentCount, int maxCount, DateTimeOffset? nextAttempt, DateTimeOffset now) =>
+        new(false, currentCount, maxCount, now, nextAttempt);
 
     /// <summary>
     /// Creates a status indicating no semaphore information is available.

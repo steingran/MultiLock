@@ -1,5 +1,4 @@
-using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Shouldly;
 using Xunit;
 
@@ -14,16 +13,19 @@ namespace MultiLock.Tests;
 /// With <c>AutoStart = false</c>, only the application acquires leadership, by calling
 /// <see cref="LeaderElectionService.TryAcquireLeadershipAsync"/>; the service keeps that leadership with
 /// heartbeats but never tries again by itself.
+/// The service runs on a fake clock, so every test controls exactly how many ticks run.
 /// </remarks>
 public class AutoStartTests
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(20);
 
-    // Long enough for many timer ticks at Interval.
+    // Long enough for many ticks at Interval.
     private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(300);
 
+    private readonly FakeTimeProvider clock = new();
+
     [Fact]
-    public async Task StartAsync_WithAutoStartFalse_DoesNotCallProviderOrStartTimers()
+    public async Task StartAsync_WithAutoStartFalse_DoesNotCallProviderOrStartTicks()
     {
         // Arrange
         var provider = new CountingProvider();
@@ -31,9 +33,10 @@ public class AutoStartTests
 
         // Act
         await service.StartAsync();
-        await Task.Delay(Settle);
+        clock.Advance(Settle);
 
         // Assert
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
         provider.AcquireCount.ShouldBe(0);
         provider.HeartbeatCount.ShouldBe(0);
         provider.GetLeaderCount.ShouldBe(0);
@@ -68,7 +71,8 @@ public class AutoStartTests
 
         // Assert
         acquired.ShouldBeTrue();
-        await TestHelpers.WaitForConditionAsync(() => provider.HeartbeatCount >= 3, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.RunTicksAsync(service.LeaseLoop, Interval, ticks: 3);
+        provider.HeartbeatCount.ShouldBe(3);
         service.IsLeader.ShouldBeTrue();
         provider.AcquireCount.ShouldBe(1);
     }
@@ -84,11 +88,13 @@ public class AutoStartTests
 
         // Act - the next heartbeat fails, so leadership is lost
         provider.HeartbeatSucceeds = false;
-        await TestHelpers.WaitForConditionAsync(() => !service.IsLeader, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, Interval);
+        service.IsLeader.ShouldBeFalse();
         int heartbeatsAfterLoss = provider.HeartbeatCount;
-        await Task.Delay(Settle);
+        clock.Advance(Settle);
 
         // Assert - no new acquisition attempt and no more heartbeats
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
         provider.AcquireCount.ShouldBe(1);
         provider.HeartbeatCount.ShouldBe(heartbeatsAfterLoss);
         service.IsLeader.ShouldBeFalse();
@@ -103,7 +109,8 @@ public class AutoStartTests
         await service.StartAsync();
         (await service.TryAcquireLeadershipAsync()).ShouldBeTrue();
         provider.HeartbeatSucceeds = false;
-        await TestHelpers.WaitForConditionAsync(() => !service.IsLeader, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, Interval);
+        service.IsLeader.ShouldBeFalse();
 
         // Act
         provider.HeartbeatSucceeds = true;
@@ -113,8 +120,8 @@ public class AutoStartTests
         reacquired.ShouldBeTrue();
         service.IsLeader.ShouldBeTrue();
         int heartbeatsAfterReacquire = provider.HeartbeatCount;
-        await TestHelpers.WaitForConditionAsync(
-            () => provider.HeartbeatCount >= heartbeatsAfterReacquire + 3, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.RunTicksAsync(service.LeaseLoop, Interval, ticks: 3);
+        provider.HeartbeatCount.ShouldBe(heartbeatsAfterReacquire + 3);
     }
 
     [Fact]
@@ -129,15 +136,18 @@ public class AutoStartTests
         // Act - leadership is lost, and the provider refuses acquisition for now
         provider.AcquireSucceeds = false;
         provider.HeartbeatSucceeds = false;
-        await TestHelpers.WaitForConditionAsync(() => !service.IsLeader, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, Interval);
+        service.IsLeader.ShouldBeFalse();
 
-        // Assert - the election timer keeps trying
-        await TestHelpers.WaitForConditionAsync(() => provider.AcquireCount >= 3, TimeSpan.FromSeconds(5), CancellationToken.None);
+        // Assert - the election ticks keep trying: one attempt per tick, after the one in StartAsync
+        await clock.RunTicksAsync(service.LeaseLoop, Interval, ticks: 3);
+        provider.AcquireCount.ShouldBe(1 + 3);
 
         // And it takes leadership again once the provider allows it
         provider.HeartbeatSucceeds = true;
         provider.AcquireSucceeds = true;
-        await TestHelpers.WaitForConditionAsync(() => service.IsLeader, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, Interval);
+        service.IsLeader.ShouldBeTrue();
     }
 
     [Fact]
@@ -150,10 +160,11 @@ public class AutoStartTests
 
         // Act
         bool acquired = await service.TryAcquireLeadershipAsync();
-        await Task.Delay(Settle);
+        clock.Advance(Settle);
 
         // Assert
         acquired.ShouldBeFalse();
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
         provider.AcquireCount.ShouldBe(1);
     }
 
@@ -168,9 +179,10 @@ public class AutoStartTests
         // Act
         bool acquired = await service.TryAcquireLeadershipAsync();
 
-        // Assert
+        // Assert: one attempt in StartAsync, one in TryAcquireLeadershipAsync, then one per election tick
         acquired.ShouldBeFalse();
-        await TestHelpers.WaitForConditionAsync(() => provider.AcquireCount >= 5, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.RunTicksAsync(service.LeaseLoop, Interval, ticks: 3);
+        provider.AcquireCount.ShouldBe(2 + 3);
     }
 
     [Fact]
@@ -183,10 +195,11 @@ public class AutoStartTests
 
         // Act
         LeadershipAcquisitionResult result = await service.TryAcquireLeadershipWithResultAsync();
-        await Task.Delay(Settle);
+        clock.Advance(Settle);
 
         // Assert
         result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
         provider.AcquireCount.ShouldBe(1);
     }
 
@@ -201,15 +214,16 @@ public class AutoStartTests
         // Act
         LeadershipAcquisitionResult result = await service.TryAcquireLeadershipWithResultAsync();
 
-        // Assert
+        // Assert: one attempt in StartAsync, one in TryAcquireLeadershipWithResultAsync, then one per election tick
         result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
-        await TestHelpers.WaitForConditionAsync(() => provider.AcquireCount >= 5, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.RunTicksAsync(service.LeaseLoop, Interval, ticks: 3);
+        provider.AcquireCount.ShouldBe(2 + 3);
     }
 
     [Fact]
-    public async Task TryAcquireLeadershipWithResultAsync_RefusedWhileParticipatingLeader_StartsElectionTimer()
+    public async Task TryAcquireLeadershipWithResultAsync_RefusedWhileParticipatingLeader_KeepsRetrying()
     {
-        // Arrange: a participating leader has no election timer running.
+        // Arrange: a participating leader sends heartbeats and makes no election attempts.
         var provider = new CountingProvider { AcquireSucceeds = true };
         await using LeaderElectionService service = CreateService(provider, autoStart: true);
         await service.StartAsync();
@@ -223,8 +237,8 @@ public class AutoStartTests
         // Assert: the instance is no longer leader and keeps retrying on the election interval.
         result.Status.ShouldBe(LeadershipAcquisitionStatus.HeldByOther);
         service.IsLeader.ShouldBeFalse();
-        await TestHelpers.WaitForConditionAsync(
-            () => provider.AcquireCount >= countAfterAttempt + 3, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await clock.RunTicksAsync(service.LeaseLoop, Interval, ticks: 3);
+        provider.AcquireCount.ShouldBe(countAfterAttempt + 3);
     }
 
     [Fact]
@@ -239,9 +253,10 @@ public class AutoStartTests
         // Act
         await service.ReleaseLeadershipAsync();
         int heartbeatsAfterRelease = provider.HeartbeatCount;
-        await Task.Delay(Settle);
+        clock.Advance(Settle);
 
         // Assert
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
         service.IsLeader.ShouldBeFalse();
         provider.AcquireCount.ShouldBe(1);
         provider.HeartbeatCount.ShouldBe(heartbeatsAfterRelease);
@@ -259,8 +274,10 @@ public class AutoStartTests
         // Act
         await service.ReleaseLeadershipAsync();
 
-        // Assert - the election timer acquires leadership again
-        await TestHelpers.WaitForConditionAsync(() => provider.AcquireCount >= 2, TimeSpan.FromSeconds(5), CancellationToken.None);
+        // Assert - the next election tick acquires leadership again
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, Interval);
+        provider.AcquireCount.ShouldBe(2);
+        service.IsLeader.ShouldBeTrue();
     }
 
     [Fact]
@@ -275,14 +292,15 @@ public class AutoStartTests
         await service.StopAsync();
         bool acquired = await service.TryAcquireLeadershipAsync();
         int acquiresAfterStop = provider.AcquireCount;
-        await Task.Delay(Settle);
+        clock.Advance(Settle);
 
-        // Assert - a failed manual attempt after stop does not restart the election timer
+        // Assert - a failed manual attempt after stop does not start election attempts again
         acquired.ShouldBeFalse();
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
         provider.AcquireCount.ShouldBe(acquiresAfterStop);
     }
 
-    private static LeaderElectionService CreateService(ILeaderElectionProvider provider, bool autoStart)
+    private LeaderElectionService CreateService(ILeaderElectionProvider provider, bool autoStart)
     {
         var options = new LeaderElectionOptions
         {
@@ -292,10 +310,7 @@ public class AutoStartTests
             AutoStart = autoStart
         };
 
-        return new LeaderElectionService(
-            provider,
-            Options.Create(options),
-            NullLogger<LeaderElectionService>.Instance);
+        return TestHelpers.CreateLeaderElectionService(provider, options, clock);
     }
 
     /// <summary>

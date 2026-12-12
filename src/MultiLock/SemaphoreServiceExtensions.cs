@@ -33,6 +33,8 @@ public static class SemaphoreServiceExtensions
         if (configureOptions != null)
             services.Configure(configureOptions);
 
+        // One clock for every service and provider in the container, so that they agree on lease times.
+        services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<ISemaphoreService, SemaphoreService>();
         services.AddHostedService<SemaphoreService>(provider =>
             (SemaphoreService)provider.GetRequiredService<ISemaphoreService>());
@@ -149,6 +151,8 @@ public static class SemaphoreServiceExtensions
         ThrowIfAlreadyRegistered(services, name);
 
         services.AddKeyedSingleton(name, new SemaphoreRegistration(name));
+        // One clock for every service and provider in the container, so that they agree on lease times.
+        services.TryAddSingleton(TimeProvider.System);
 
         // The semaphore name defaults to the name. This runs before the caller's action, so the caller can override it.
         services.AddOptions<SemaphoreOptions>(name).Configure(options => options.SemaphoreName = name);

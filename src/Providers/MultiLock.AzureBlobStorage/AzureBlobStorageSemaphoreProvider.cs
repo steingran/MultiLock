@@ -3,6 +3,7 @@ using System.Text.Json;
 using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -32,6 +33,7 @@ public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphorePr
 {
     private readonly AzureBlobStorageSemaphoreOptions options;
     private readonly ILogger<AzureBlobStorageSemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly BlobServiceClient blobServiceClient;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private volatile bool isInitialized;
@@ -42,12 +44,32 @@ public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphorePr
     /// </summary>
     /// <param name="options">The Azure Blob Storage options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public AzureBlobStorageSemaphoreProvider(
         IOptions<AzureBlobStorageSemaphoreOptions> options,
         ILogger<AzureBlobStorageSemaphoreProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AzureBlobStorageSemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public AzureBlobStorageSemaphoreProvider(
+        IOptions<AzureBlobStorageSemaphoreOptions> options,
+        ILogger<AzureBlobStorageSemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -93,7 +115,7 @@ public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphorePr
                 BlobClient blobClient = await GetBlobClientAsync(semaphoreName, cancellationToken);
                 (SemaphoreData data, ETag etag) = await ReadSemaphoreDataAsync(blobClient, cancellationToken);
 
-                DateTimeOffset now = DateTimeOffset.UtcNow;
+                DateTimeOffset now = timeProvider.GetUtcNow();
                 DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
                 // Remove expired holders
@@ -260,7 +282,7 @@ public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphorePr
                     return false;
                 }
 
-                holder.LastHeartbeat = DateTimeOffset.UtcNow;
+                holder.LastHeartbeat = timeProvider.GetUtcNow();
                 holder.Metadata = new Dictionary<string, string>(metadata);
 
                 if (await TryWriteSemaphoreDataAsync(blobClient, data, etag, cancellationToken))
@@ -301,7 +323,7 @@ public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphorePr
             await EnsureInitializedAsync(cancellationToken);
             BlobClient blobClient = await GetBlobClientAsync(semaphoreName, cancellationToken);
             (SemaphoreData data, _) = await ReadSemaphoreDataAsync(blobClient, cancellationToken);
-            DateTimeOffset expiryTime = DateTimeOffset.UtcNow.Subtract(slotTimeout);
+            DateTimeOffset expiryTime = timeProvider.GetUtcNow().Subtract(slotTimeout);
             return data.Holders.Count(h => h.LastHeartbeat >= expiryTime);
         }
         catch (OperationCanceledException)
@@ -436,6 +458,8 @@ public sealed class AzureBlobStorageSemaphoreProvider : IFencingTokenSemaphorePr
     // Exponential backoff with jitter between optimistic-concurrency (ETag) conflict retries.
     // Without a delay, contending callers re-read and re-write in a tight loop, amplifying
     // contention and burning the (small) retry budget against each other.
+    // The delay waits for other writers of the blob, not for lease time, so it uses real time and not the
+    // injected TimeProvider.
     private static Task DelayBeforeRetryAsync(int attempt, CancellationToken cancellationToken)
     {
         double baseMs = 25 * Math.Pow(2, attempt);

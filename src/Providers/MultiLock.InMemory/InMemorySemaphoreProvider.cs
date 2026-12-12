@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MultiLock.InMemory;
 
@@ -15,6 +16,7 @@ namespace MultiLock.InMemory;
 public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
 {
     private readonly ILogger<InMemorySemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     // All access is serialized through @lock, so plain Dictionary is sufficient.
     private readonly Dictionary<string, Dictionary<string, SemaphoreSlotRecord>> semaphores = new();
     // The last fencing token of each semaphore name. An entry stays when the semaphore has no
@@ -27,9 +29,27 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
     /// Initializes a new instance of the <see cref="InMemorySemaphoreProvider"/> class.
     /// </summary>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public InMemorySemaphoreProvider(ILogger<InMemorySemaphoreProvider> logger)
+        : this(logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="InMemorySemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public InMemorySemaphoreProvider(
+        ILogger<InMemorySemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
     /// <inheritdoc />
@@ -69,7 +89,7 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
             // would proceed to repopulate state on an already-disposed provider.
             ThrowIfDisposed();
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
             DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
             if (!semaphores.TryGetValue(semaphoreName, out Dictionary<string, SemaphoreSlotRecord>? holders))
@@ -179,7 +199,7 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
             var updatedSlot = new SemaphoreSlotRecord(
                 holderId,
                 existingSlot.AcquiredAt,
-                DateTimeOffset.UtcNow,
+                timeProvider.GetUtcNow(),
                 new Dictionary<string, string>(metadata),
                 existingSlot.FencingToken);
 
@@ -209,7 +229,7 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
             if (!semaphores.TryGetValue(semaphoreName, out Dictionary<string, SemaphoreSlotRecord>? holders))
                 return Task.FromResult(0);
 
-            DateTimeOffset expiryTime = DateTimeOffset.UtcNow.Subtract(slotTimeout);
+            DateTimeOffset expiryTime = timeProvider.GetUtcNow().Subtract(slotTimeout);
             int count = holders.Values.Count(slot => slot.LastHeartbeat >= expiryTime);
             return Task.FromResult(count);
         }

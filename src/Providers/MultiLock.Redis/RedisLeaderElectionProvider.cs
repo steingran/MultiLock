@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -14,6 +15,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
 {
     private readonly RedisLeaderElectionOptions options;
     private readonly ILogger<RedisLeaderElectionProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly RedisConnection connection;
     private volatile bool isDisposed;
 
@@ -22,12 +24,32 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
     /// </summary>
     /// <param name="options">The Redis options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public RedisLeaderElectionProvider(
         IOptions<RedisLeaderElectionOptions> options,
         ILogger<RedisLeaderElectionProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RedisLeaderElectionProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public RedisLeaderElectionProvider(
+        IOptions<RedisLeaderElectionOptions> options,
+        ILogger<RedisLeaderElectionProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -54,7 +76,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
         {
             IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
 
             var leaderData = new LeaderData
             {
@@ -169,7 +191,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
                 end
                 return 0";
 
-            string now = DateTimeOffset.UtcNow.ToString("O");
+            string now = timeProvider.GetUtcNow().ToString("O");
             string metadataJson = JsonSerializer.Serialize(metadata);
             long leaseMs = (long)options.LeaseDuration.TotalMilliseconds;
 

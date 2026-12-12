@@ -1,6 +1,7 @@
 ﻿using System.Text;
 using System.Text.Json;
 using Consul;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -35,6 +36,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 {
     private readonly ConsulSemaphoreOptions options;
     private readonly ILogger<ConsulSemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly ConsulClient consulClient;
     private readonly Dictionary<string, Dictionary<string, string>> activeSessions = new();
     // The fencing token of each session in activeSessions, by session ID. Guarded by sessionLock.
@@ -47,12 +49,32 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     /// </summary>
     /// <param name="options">The Consul options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public ConsulSemaphoreProvider(
         IOptions<ConsulSemaphoreOptions> options,
         ILogger<ConsulSemaphoreProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ConsulSemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public ConsulSemaphoreProvider(
+        IOptions<ConsulSemaphoreOptions> options,
+        ILogger<ConsulSemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -171,8 +193,8 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 var holderData = new HolderData
                 {
                     HolderId = holderId,
-                    AcquiredAt = DateTimeOffset.UtcNow,
-                    LastHeartbeat = DateTimeOffset.UtcNow,
+                    AcquiredAt = timeProvider.GetUtcNow(),
+                    LastHeartbeat = timeProvider.GetUtcNow(),
                     Metadata = new Dictionary<string, string>(metadata),
                     SessionId = sessionId
                 };
@@ -561,7 +583,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             return false;
         }
 
-        existingData.LastHeartbeat = DateTimeOffset.UtcNow;
+        existingData.LastHeartbeat = timeProvider.GetUtcNow();
         existingData.Metadata = new Dictionary<string, string>(metadata);
 
         string json = JsonSerializer.Serialize(existingData);
