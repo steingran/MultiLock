@@ -134,9 +134,12 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 }
             }
 
-            // Get all children and check if we're the leader (lowest sequence number)
+            // Get all children and check if we're the leader (lowest sequence number). Order by the
+            // ZooKeeper-assigned sequence suffix, not by the full node name: names are
+            // "{participantId}-{seq}", so a sort by name lets the participant whose ID sorts first
+            // lead while another participant also leads (issue #219).
             ChildrenResult? children = await zooKeeper!.getChildrenAsync(electionPath);
-            var sortedChildren = children.Children.OrderBy(c => c).ToList();
+            List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
 
             // Extract the node name from the created path
             string createdNodeName = createdPath.Substring(createdPath.LastIndexOf('/') + 1);
@@ -325,7 +328,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             }
 
             // Get the leader (node with lowest sequence number)
-            var sortedChildren = children.Children.OrderBy(c => c).ToList();
+            List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
             string? leaderNode = sortedChildren[0];
             string leaderPath = $"{electionPath}/{leaderNode}";
 
