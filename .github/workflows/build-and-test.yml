@@ -36,8 +36,9 @@ jobs:
       run: docker compose up -d --wait
       working-directory: ./tests
 
+    # The conformance tests start their own containers and run in the conformance job.
     - name: Run tests
-      run: dotnet test --configuration Release --no-build --verbosity normal --blame-hang-timeout 150s -d run.log --logger "trx;LogFilePrefix=testResults" --collect:"XPlat Code Coverage"
+      run: dotnet test --configuration Release --no-build --verbosity normal --blame-hang-timeout 150s -d run.log --logger "trx;LogFilePrefix=testResults" --collect:"XPlat Code Coverage" --filter "Category!=Conformance"
       timeout-minutes: 10
 
     - name: Upload coverage to Codecov
@@ -73,3 +74,37 @@ jobs:
       if: always()
       run: docker compose down
       working-directory: ./tests
+
+  conformance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Setup .NET SDK
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: |
+          10.0.x
+          11.0.x
+
+    - name: Build conformance tests
+      run: dotnet build tests/MultiLock.ConformanceTests --configuration Release
+
+    # Testcontainers starts one container per backend; no docker compose needed.
+    - name: Run conformance tests
+      run: dotnet test tests/MultiLock.ConformanceTests --configuration Release --no-build --verbosity normal --blame-hang-timeout 180s --logger "trx;LogFilePrefix=conformance"
+      timeout-minutes: 15
+
+    - name: Conformance report
+      uses: dorny/test-reporter@v3
+      if: always()
+      with:
+        name: Conformance Results
+        path: '**/conformance*.trx'
+        reporter: dotnet-trx
+        fail-on-empty: false
