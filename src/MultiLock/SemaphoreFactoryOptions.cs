@@ -21,8 +21,10 @@ public sealed class SemaphoreFactoryOptions
     /// <c>123</c> in the factory <c>orders</c> has the semaphore name <c>orders.123</c> in the store.
     /// </summary>
     /// <remarks>
-    /// Only letters, digits, underscores and hyphens are allowed, at most <see cref="MaxNameLength"/> characters.
-    /// The dependency injection methods set the name to the name of the registration.
+    /// Only lowercase letters (a-z), digits, underscores and hyphens are allowed, at most
+    /// <see cref="MaxNameLength"/> characters, and not a device name that Windows reserves (<c>con</c>,
+    /// <c>nul</c>, <c>com1</c> and so on). The dependency injection methods set the name to the name of the
+    /// registration.
     /// </remarks>
     public string Name { get; set; } = string.Empty;
 

@@ -429,11 +429,11 @@ How the factory works:
 
 #### Keys and Names in the Store
 
-The factory turns each key into a semaphore name: `{factory name}.{key}`. Letters, digits, `_` and `-` stay as they are. Each other character becomes `.` and its UTF-8 bytes in hex, so `order:123` in the factory `orders` is `orders.order.3A123`. Two different keys never get the same name. A key whose name would be longer than 200 characters gets a name with a SHA-256 hash. Use `GetSemaphoreName(key)` to find a key in the store.
+The factory turns each key into a semaphore name: `{factory name}.{key}`. Lowercase letters, digits, `_` and `-` stay as they are. Each other character, capital letters included, becomes `.` and its UTF-8 bytes in lowercase hex. So `order:123` in the factory `orders` is `orders.order.3a123`, and `Order-A` is `orders..4frder-.41`. Two different keys never get the same name. A key whose name would be longer than 200 characters gets a name with a SHA-256 hash. Use `GetSemaphoreName(key)` to find a key in the store.
 
-- The factory name may contain only letters, digits, `_` and `-`. Two factories never share a name in the store.
+- **Keys are case-sensitive in every store.** `Order-A` and `order-a` are two locks. The names in the store contain no capital letters, so this is also true in stores that compare names without case: SQL Server with a case-insensitive collation, and the File System provider on Windows and macOS. Keys in lowercase give the shortest and most readable names.
+- The factory name may contain only lowercase letters (`a-z`), digits, `_` and `-`. It may not be a device name that Windows reserves (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`): Windows does not allow `con.123` as a directory name. Two factories never share a name in the store.
 - Do not give a named semaphore (`AddKeyed...Semaphore`) a `SemaphoreName` that starts with the name of a factory and a period: it would share a semaphore with a key of the factory.
-- Some stores compare names without case: SQL Server with its default collation, and the File System provider on Windows and macOS. There, `Order-A` and `order-a` are one lock. This is safe, but a caller that holds one of these keys and asks for the other one waits for itself. Use keys in one case.
 - All instances of the application must use the same factory name and the same `MaxCount` for a kind of lock.
 
 #### What Stays in the Store

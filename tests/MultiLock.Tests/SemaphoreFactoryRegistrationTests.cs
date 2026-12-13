@@ -82,6 +82,8 @@ public class SemaphoreFactoryRegistrationTests
     [Theory]
     [InlineData("orders.v2")]
     [InlineData("order:locks")]
+    [InlineData("Orders")]
+    [InlineData("con")]
     [InlineData("")]
     public void AddSemaphoreFactory_InvalidName_ShouldThrow(string name)
     {
@@ -217,7 +219,7 @@ public class SemaphoreFactoryRegistrationTests
 
             lease.ShouldNotBeNull();
             (await factory.TryAcquireAsync("order:123")).ShouldBeNull();
-            Directory.Exists(Path.Combine(directory, "orders.order.3A123")).ShouldBeTrue();
+            Directory.Exists(Path.Combine(directory, "orders.order.3a123")).ShouldBeTrue();
         }
         finally
         {

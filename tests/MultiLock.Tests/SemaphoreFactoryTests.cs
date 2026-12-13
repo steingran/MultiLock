@@ -36,7 +36,7 @@ public class SemaphoreFactoryTests : IAsyncLifetime
 
         lease.ShouldNotBeNull();
         lease.Key.ShouldBe("order:123");
-        lease.SemaphoreName.ShouldBe("orders.order.3A123");
+        lease.SemaphoreName.ShouldBe("orders.order.3a123");
         lease.SemaphoreName.ShouldBe(factory.GetSemaphoreName("order:123"));
         lease.IsLost.ShouldBeFalse();
         lease.IsDisposed.ShouldBeFalse();
@@ -98,6 +98,22 @@ public class SemaphoreFactoryTests : IAsyncLifetime
         await leaseA.DisposeAsync();
         await using SemaphoreLease? leaseB = await processB.TryAcquireAsync("order:123");
         leaseB.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task TryAcquireAsync_KeysThatOnlyDifferInCase_OnACaseInsensitiveStore_ShouldBeIndependent()
+    {
+        // Like SQL Server with a case-insensitive collation, or the File System provider on Windows.
+        var caseInsensitiveStore = new CaseInsensitiveProvider(provider);
+        SemaphoreFactory factory = CreateFactory(provider: caseInsensitiveStore);
+
+        await using SemaphoreLease? lower = await factory.TryAcquireAsync("order-a");
+        await using SemaphoreLease? upper = await factory.TryAcquireAsync("Order-A");
+        await using SemaphoreLease? allUpper = await factory.TryAcquireAsync("ORDER-A");
+
+        lower.ShouldNotBeNull();
+        upper.ShouldNotBeNull("a key that differs only in case is another lock, also in a store that ignores case");
+        allUpper.ShouldNotBeNull();
     }
 
     [Fact]
@@ -587,6 +603,8 @@ public class SemaphoreFactoryTests : IAsyncLifetime
     public void Constructor_InvalidOptions_ShouldThrow()
     {
         Should.Throw<ArgumentException>(() => CreateFactory(options => options.Name = "orders.v2"));
+        Should.Throw<ArgumentException>(() => CreateFactory(options => options.Name = "Orders"));
+        Should.Throw<ArgumentException>(() => CreateFactory(options => options.Name = "con"));
         Should.Throw<ArgumentException>(() => CreateFactory(options => options.MaxCount = 0));
         Should.Throw<ArgumentException>(() => CreateFactory(options => options.HeartbeatTimeout = options.HeartbeatInterval));
         Should.Throw<ArgumentException>(() => CreateFactory(options => options.AcquisitionInterval = TimeSpan.Zero));
@@ -608,6 +626,45 @@ public class SemaphoreFactoryTests : IAsyncLifetime
             clock ?? TimeProvider.System);
         factories.Add(factory);
         return factory;
+    }
+
+    /// <summary>
+    /// A store that compares semaphore names without case: it lowercases each name before the inner provider sees it.
+    /// </summary>
+    private sealed class CaseInsensitiveProvider(InMemorySemaphoreProvider inner) : IFencingTokenSemaphoreProvider
+    {
+        private static string Fold(string semaphoreName) => semaphoreName.ToLowerInvariant();
+
+        public Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(string semaphoreName, string holderId, int maxCount,
+            IReadOnlyDictionary<string, string> metadata, TimeSpan slotTimeout, CancellationToken cancellationToken = default) =>
+            inner.TryAcquireWithFencingTokenAsync(Fold(semaphoreName), holderId, maxCount, metadata, slotTimeout, cancellationToken);
+
+        public Task<bool> TryAcquireAsync(string semaphoreName, string holderId, int maxCount,
+            IReadOnlyDictionary<string, string> metadata, TimeSpan slotTimeout, CancellationToken cancellationToken = default) =>
+            inner.TryAcquireAsync(Fold(semaphoreName), holderId, maxCount, metadata, slotTimeout, cancellationToken);
+
+        public Task ReleaseAsync(string semaphoreName, string holderId, CancellationToken cancellationToken = default) =>
+            inner.ReleaseAsync(Fold(semaphoreName), holderId, cancellationToken);
+
+        public Task<bool> UpdateHeartbeatAsync(string semaphoreName, string holderId,
+            IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken = default) =>
+            inner.UpdateHeartbeatAsync(Fold(semaphoreName), holderId, metadata, cancellationToken);
+
+        public Task<int> GetCurrentCountAsync(string semaphoreName, TimeSpan slotTimeout, CancellationToken cancellationToken = default) =>
+            inner.GetCurrentCountAsync(Fold(semaphoreName), slotTimeout, cancellationToken);
+
+        public Task<IReadOnlyList<SemaphoreHolder>> GetHoldersAsync(string semaphoreName, CancellationToken cancellationToken = default) =>
+            inner.GetHoldersAsync(Fold(semaphoreName), cancellationToken);
+
+        public Task<bool> IsHoldingAsync(string semaphoreName, string holderId, CancellationToken cancellationToken = default) =>
+            inner.IsHoldingAsync(Fold(semaphoreName), holderId, cancellationToken);
+
+        public Task<bool> HealthCheckAsync(CancellationToken cancellationToken = default) => inner.HealthCheckAsync(cancellationToken);
+
+        public void Dispose()
+        {
+            // The test class disposes the inner provider.
+        }
     }
 
     private static Mock<IFencingTokenSemaphoreProvider> CreateAcquiringMock()
