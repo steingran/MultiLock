@@ -435,5 +435,90 @@ public class InMemorySemaphoreProviderTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(
             () => provider.IsHoldingAsync("sem", null!));
     }
+    [Fact]
+    public async Task ReleaseAsync_LastHolder_ShouldLeaveNoEntry()
+    {
+        var metadata = new Dictionary<string, string>();
+        var slotTimeout = TimeSpan.FromMinutes(5);
+
+        for (int i = 0; i < 100; i++)
+        {
+            string semaphoreName = $"order-{i}";
+            (await provider.TryAcquireAsync(semaphoreName, "holder-1", 2, metadata, slotTimeout)).ShouldBeTrue();
+            (await provider.TryAcquireAsync(semaphoreName, "holder-2", 2, metadata, slotTimeout)).ShouldBeTrue();
+
+            await provider.ReleaseAsync(semaphoreName, "holder-1");
+            provider.SemaphoreNameCount.ShouldBe(1);
+
+            await provider.ReleaseAsync(semaphoreName, "holder-2");
+            provider.SemaphoreNameCount.ShouldBe(0);
+        }
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_UnknownHolderOrName_ShouldLeaveNoEntry()
+    {
+        await provider.ReleaseAsync("never-used", "holder-1");
+        provider.SemaphoreNameCount.ShouldBe(0);
+
+        await provider.TryAcquireAsync("sem", "holder-1", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+        await provider.ReleaseAsync("sem", "holder-2");
+        provider.SemaphoreNameCount.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_AfterExpiryCleanup_ShouldLeaveNoEntry()
+    {
+        var clock = new FakeTimeProvider();
+        using var clockProvider = new InMemorySemaphoreProvider(
+            loggerFactory.CreateLogger<InMemorySemaphoreProvider>(), clock);
+        var metadata = new Dictionary<string, string>();
+        var slotTimeout = TimeSpan.FromSeconds(10);
+
+        // holder-1 never releases. Its slot expires.
+        await clockProvider.TryAcquireAsync("sem", "holder-1", 1, metadata, slotTimeout);
+        clock.Advance(slotTimeout + TimeSpan.FromTicks(1));
+
+        // The acquisition of holder-2 removes the expired slot of holder-1.
+        (await clockProvider.TryAcquireAsync("sem", "holder-2", 1, metadata, slotTimeout)).ShouldBeTrue();
+        await clockProvider.ReleaseAsync("sem", "holder-2");
+
+        clockProvider.SemaphoreNameCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_AfterNameEntryIsRemoved_ShouldGiveLargerToken()
+    {
+        var metadata = new Dictionary<string, string>();
+        var slotTimeout = TimeSpan.FromMinutes(5);
+        long previous = 0;
+
+        for (int i = 0; i < 5; i++)
+        {
+            SemaphoreAcquireResult result = await provider.TryAcquireWithFencingTokenAsync(
+                "sem", "holder-1", 1, metadata, slotTimeout);
+            await provider.ReleaseAsync("sem", "holder-1");
+            provider.SemaphoreNameCount.ShouldBe(0);
+
+            long token = result.FencingToken.ShouldNotBeNull();
+            token.ShouldBeGreaterThan(previous);
+            previous = token;
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_RefusedAcquisition_ShouldNotUseToken()
+    {
+        var metadata = new Dictionary<string, string>();
+        var slotTimeout = TimeSpan.FromMinutes(5);
+
+        SemaphoreAcquireResult first = await provider.TryAcquireWithFencingTokenAsync("sem", "holder-1", 1, metadata, slotTimeout);
+        SemaphoreAcquireResult refused = await provider.TryAcquireWithFencingTokenAsync("sem", "holder-2", 1, metadata, slotTimeout);
+        await provider.ReleaseAsync("sem", "holder-1");
+        SemaphoreAcquireResult next = await provider.TryAcquireWithFencingTokenAsync("sem", "holder-2", 1, metadata, slotTimeout);
+
+        refused.Acquired.ShouldBeFalse();
+        next.FencingToken.ShouldBe(first.FencingToken + 1);
+    }
 }
 

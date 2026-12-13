@@ -43,7 +43,7 @@ public class KeyedSemaphoreFencingTokenTests
     }
 
     [Fact]
-    public async Task TwoKeyedSemaphores_ShouldHaveIndependentTokenSequences()
+    public async Task TwoKeyedSemaphores_TokensOfEachSemaphore_ShouldIncrease()
     {
         // Arrange: two keyed semaphores on the same in-memory backend, the way two locks would
         // share a database.
@@ -73,10 +73,8 @@ public class KeyedSemaphoreFencingTokenTests
         fourthA.ShouldBeGreaterThan(thirdA);
         secondB.ShouldBeGreaterThan(firstB);
 
-        // Assert: "b" has its own sequence. It starts where "a" started, and it does not continue
-        // after the tokens of "a".
-        firstB.ShouldBe(firstA);
-        secondB.ShouldBe(secondA);
+        // The tokens of "a" and "b" are not related. A provider can give each name its own
+        // sequence, or use one counter for all names (the in-memory provider does).
 
         await host.StopAsync();
     }

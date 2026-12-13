@@ -9,9 +9,18 @@ namespace MultiLock.InMemory;
 /// It does not provide true distributed coordination across multiple processes or machines.
 /// </summary>
 /// <remarks>
-/// Fencing tokens come from a counter per semaphore name that this provider instance keeps in
-/// memory. The tokens are correct for all services that share the provider instance. The counter
-/// starts again when the process restarts, so do not store these tokens in a durable resource.
+/// <para>
+/// Fencing tokens come from one counter for all semaphore names that this provider instance keeps
+/// in memory. Each new acquisition of any name gets a larger token, so the tokens of each name
+/// increase, but they are not consecutive. The tokens are correct for all services that share the
+/// provider instance. The counter starts again when the process restarts, so do not store these
+/// tokens in a durable resource.
+/// </para>
+/// <para>
+/// A semaphore name that has no holders after a release or an expiry cleanup leaves no entry.
+/// A name whose holders all expired without a release keeps its entry until a later acquisition
+/// of that name removes the expired holders, or until the provider is disposed.
+/// </para>
 /// </remarks>
 public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
 {
@@ -19,9 +28,9 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
     private readonly TimeProvider timeProvider;
     // All access is serialized through @lock, so plain Dictionary is sufficient.
     private readonly Dictionary<string, Dictionary<string, SemaphoreSlotRecord>> semaphores = new();
-    // The last fencing token of each semaphore name. An entry stays when the semaphore has no
-    // holders, so that a later acquisition gets a larger token.
-    private readonly Dictionary<string, long> lastFencingTokens = new();
+    // The last fencing token of all semaphore names. One counter for all names keeps no state for a
+    // name without holders, and a later acquisition of a name still gets a larger token.
+    private long lastFencingToken;
     private readonly object @lock = new();
     private volatile bool isDisposed;
 
@@ -116,7 +125,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
                 return Task.FromResult(SemaphoreAcquireResult.Success(existingSlot.FencingToken));
             }
 
-            // Check if there's room for a new slot
+            // Check if there's room for a new slot. A refused acquisition leaves the holders
+            // dictionary with at least one holder (maxCount is at least 1), so no empty entry stays.
             if (holders.Count >= maxCount)
             {
                 logger.LogDebug("Semaphore {SemaphoreName} is full ({CurrentCount}/{MaxCount}). Cannot acquire slot for holder {HolderId}",
@@ -125,9 +135,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
                 return Task.FromResult(SemaphoreAcquireResult.NotAcquired);
             }
 
-            // Acquire a new slot. Each new slot gets the next token of this semaphore name.
-            long fencingToken = lastFencingTokens.GetValueOrDefault(semaphoreName) + 1;
-            lastFencingTokens[semaphoreName] = fencingToken;
+            // Acquire a new slot. Each new slot gets the next token of the provider instance.
+            long fencingToken = ++lastFencingToken;
 
             var newSlot = new SemaphoreSlotRecord(holderId, now, now, new Dictionary<string, string>(metadata), fencingToken);
             holders[holderId] = newSlot;
@@ -161,6 +170,10 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
                 logger.LogInformation("Released slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
             }
+
+            // A name without holders leaves no entry.
+            if (holders.Count == 0)
+                semaphores.Remove(semaphoreName);
         }
 
         return Task.CompletedTask;
@@ -298,6 +311,18 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
             if (isDisposed) return;
             isDisposed = true;
             semaphores.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Gets the number of semaphore names that have an entry. For tests only.
+    /// </summary>
+    internal int SemaphoreNameCount
+    {
+        get
+        {
+            lock (@lock)
+                return semaphores.Count;
         }
     }
 

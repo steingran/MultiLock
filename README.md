@@ -448,7 +448,7 @@ A key that is released leaves no holder in the store, and no provider keeps a co
 | Azure Blob Storage | Nothing. The last release deletes the holders blob. The token comes from 256 counter blobs that all names share. |
 | File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and a cleanup that an acquisition starts, at most once in five minutes, removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
 | ZooKeeper | Nothing after the last release. A connected provider checks for empty parents once a minute, including those left by expired sessions and older versions. Reserve `RootPath` for semaphores. |
-| In-Memory | One entry in memory, until the process stops. |
+| In-Memory | Nothing. The token comes from one counter for all names. A key whose holders expired without a release keeps one entry in memory until it is acquired again. |
 
 Earlier versions of the Redis, Azure Blob Storage and File System providers kept a counter for each name. The first acquisition of a name after the upgrade moves that counter into the shared counters, so tokens never go back. Old counters of names that are not acquired again stay; delete them only if you do not need the tokens of those names to continue. Stop all instances of the earlier version before the new version uses the same store: an earlier version does not know the shared counters and can give a smaller token.
 
@@ -1187,7 +1187,7 @@ The token is `long?`. It is `null` when the provider cannot give a correct token
 | File System | Yes | Counter file `~stripes/NNN.fencing-token`, shared by the names of one of 256 stripes |
 | Consul | Yes | Raft index of the write that acquired the holder key |
 | ZooKeeper | Yes | `czxid` (transaction ID of the create operation) of the holder node |
-| In-Memory | Yes, in one process | Counter in the provider instance; it starts again when the process restarts |
+| In-Memory | Yes, in one process | One counter for all names in the provider instance; it starts again when the process restarts |
 | Your own `ISemaphoreProvider` | Only if it also implements `IFencingTokenSemaphoreProvider` | |
 
 Notes:

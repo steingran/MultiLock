@@ -1,4 +1,4 @@
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -348,21 +348,23 @@ public class SemaphoreFencingTokenTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Provider_TokensOfDifferentSemaphores_AreIndependent()
+    public async Task Provider_TokensOfEachSemaphore_Increase_WhenSemaphoresAreMixed()
     {
-        for (int i = 0; i < 3; i++)
+        // The contract asks only that the tokens of each name increase. The tokens of different
+        // names may come from one counter, so do not expect a name to start at 1.
+        var lastTokens = new Dictionary<string, long>();
+        string[] order = ["semaphore-a", "semaphore-a", "semaphore-b", "semaphore-a", "semaphore-b", "semaphore-c"];
+
+        foreach (string name in order)
         {
-            await provider.TryAcquireWithFencingTokenAsync("semaphore-a", "holder", 1, noMetadata, TimeSpan.FromMinutes(5));
-            await provider.ReleaseAsync("semaphore-a", "holder");
+            SemaphoreAcquireResult result = await provider.TryAcquireWithFencingTokenAsync(
+                name, "holder", 1, noMetadata, TimeSpan.FromMinutes(5));
+            await provider.ReleaseAsync(name, "holder");
+
+            long token = result.FencingToken.ShouldNotBeNull();
+            token.ShouldBeGreaterThan(lastTokens.GetValueOrDefault(name));
+            lastTokens[name] = token;
         }
-
-        SemaphoreAcquireResult firstOfB = await provider.TryAcquireWithFencingTokenAsync(
-            "semaphore-b", "holder", 1, noMetadata, TimeSpan.FromMinutes(5));
-        SemaphoreAcquireResult nextOfA = await provider.TryAcquireWithFencingTokenAsync(
-            "semaphore-a", "holder", 1, noMetadata, TimeSpan.FromMinutes(5));
-
-        firstOfB.FencingToken.ShouldBe(1);
-        nextOfA.FencingToken.ShouldBe(4);
     }
 
     [Fact]
