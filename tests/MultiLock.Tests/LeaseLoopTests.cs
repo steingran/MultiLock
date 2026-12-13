@@ -187,6 +187,63 @@ public class LeaseLoopTests
     }
 
     [Fact]
+    public async Task Tick_ReturningNullAfterAStopFromAnotherThread_CountsAsCompleted()
+    {
+        // Arrange: the tick starts a stop on another thread and returns null only after the stop has cancelled
+        // the run. This is what a lease does when a callback of its lost token disposes it.
+        LeaseLoop? loop = null;
+        Task? stopTask = null;
+        loop = new LeaseLoop(clock, async ct =>
+        {
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using CancellationTokenRegistration registration = ct.Register(() => stopped.TrySetResult());
+            using (ExecutionContext.SuppressFlow())
+                stopTask = Task.Run(() => loop!.StopAsync());
+            await stopped.Task.WaitAsync(WaitTimeout);
+            return null;
+        }, logger);
+
+        // Act
+        await loop.RestartAsync(TimeSpan.Zero);
+
+        // Assert: the tick ended the run, so it counts, although the stop came in before the loop saw the null.
+        await WaitForTicksAsync(loop, 1);
+        await stopTask!.WaitAsync(WaitTimeout);
+        loop.IsRunning.ShouldBeFalse();
+        logger.Errors.ShouldBeEmpty();
+        await loop.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Tick_ReturningAPeriodAfterAStopFromAnotherThread_DoesNotCount()
+    {
+        // Arrange: the tick starts a stop on another thread and returns a period only after the stop has
+        // cancelled the run. The run was stopped, not ended by the tick, so the tick does not count.
+        LeaseLoop? loop = null;
+        var stopTask = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        loop = new LeaseLoop(clock, async ct =>
+        {
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using CancellationTokenRegistration registration = ct.Register(() => stopped.TrySetResult());
+            using (ExecutionContext.SuppressFlow())
+                stopTask.TrySetResult(Task.Run(() => loop!.StopAsync()));
+            await stopped.Task.WaitAsync(WaitTimeout);
+            return Period;
+        }, logger);
+
+        // Act
+        await loop.RestartAsync(TimeSpan.Zero);
+        Task stop = await stopTask.Task.WaitAsync(WaitTimeout);
+        await stop.WaitAsync(WaitTimeout);
+
+        // Assert
+        loop.IsRunning.ShouldBeFalse();
+        loop.CompletedTicks.ShouldBe(0);
+        logger.Errors.ShouldBeEmpty();
+        await loop.DisposeAsync();
+    }
+
+    [Fact]
     public async Task DisposeAsync_WithAClockThatIsNeverAdvanced_Completes()
     {
         // Arrange
