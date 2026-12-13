@@ -31,5 +31,12 @@ internal sealed class HolderFileContent
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public long? FencingToken { get; set; }
-}
 
+    /// <summary>
+    /// Gets or sets the slot timeout that the holder gave when it acquired or renewed the slot. The
+    /// cleanup of names that are not used any more uses it to find expired holders. Null in a file
+    /// that an earlier version of this library wrote.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public TimeSpan? SlotTimeout { get; set; }
+}

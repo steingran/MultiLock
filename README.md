@@ -446,7 +446,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 | Consul | Nothing. The token is the Raft index of the write. |
 | Redis | The counter key `{prefix:name}:fencing`. |
 | Azure Blob Storage | The holders blob and the counter blob. |
-| File System | The directory with its lock file and counter file. |
+| File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and about every five minutes it removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
 | ZooKeeper | The parent node of the semaphore. |
 | In-Memory | One entry in memory, until the process stops. |
 
@@ -756,6 +756,8 @@ await foreach (var change in service.GetLeadershipChangesAsync(cancellationToken
 - Uses file locking for mutual exclusion
 - **Note**: Only suitable for single-machine scenarios
 - File locks are automatically released on process termination
+- Semaphores: a name has a directory only while it has holders. The lock files and fencing token counters are in the `~stripes` directory (256 stripes; a name is put in a stripe by a hash of the name). Do not delete the `~stripes` directory: without the counters, tokens start again at 1. Use the directory only for semaphores of this provider: the cleanup removes subdirectories that have no holder files
+- Semaphores, upgrade from an earlier version: the provider moves the old counter file `.fencing-token` of a name into its stripe counter, so tokens continue to increase. Stop all instances with the earlier version before you start the new version on the same directory: the two versions use different lock files and do not exclude each other
 
 #### Consul Provider
 
@@ -1168,7 +1170,7 @@ The token is `long?`. It is `null` when the provider cannot give a correct token
 | PostgreSQL | Yes | Identity column `fencing_token` of the semaphore table |
 | Redis | Yes | Counter key `{prefix:name}:fencing`, incremented with `INCR` in the acquire script |
 | Azure Blob Storage | Yes | Counter blob `{name}.fencing-token`, incremented with a conditional write (ETag) |
-| File System | Yes | Counter file `.fencing-token` in the directory of the semaphore |
+| File System | Yes | Counter file `~stripes/NNN.fencing-token`, shared by the names of one of 256 stripes |
 | Consul | Yes | Raft index of the write that acquired the holder key |
 | ZooKeeper | Yes | `czxid` (transaction ID of the create operation) of the holder node |
 | In-Memory | Yes, in one process | Counter in the provider instance; it starts again when the process restarts |
