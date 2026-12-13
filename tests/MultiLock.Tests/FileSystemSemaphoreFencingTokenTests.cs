@@ -31,7 +31,13 @@ public class FileSystemSemaphoreFencingTokenTests : IDisposable
 
     private string SemaphoreDirectory => Path.Combine(directoryPath, semaphoreName);
 
+    // The counter file of earlier versions, in the directory of the name.
     private string CounterFilePath => Path.Combine(SemaphoreDirectory, FileSystemSemaphoreProvider.FencingTokenFileName);
+
+    private string StripeCounterFilePath => Path.Combine(
+        directoryPath,
+        FileSystemSemaphoreProvider.StripeDirectoryName,
+        $"{FileSystemSemaphoreProvider.GetStripe(SemaphoreDirectory):D3}.fencing-token");
 
     private FileSystemSemaphoreProvider CreateProvider(string fileExtension = ".holder")
     {
@@ -60,9 +66,10 @@ public class FileSystemSemaphoreFencingTokenTests : IDisposable
         second.ShouldBe(SemaphoreAcquireResult.Success(2));
         third.ShouldBe(SemaphoreAcquireResult.Success(3));
 
-        // The counter stays in the directory while the semaphore has no holders.
+        // The counter stays in the stripe when the directory of the name is removed.
         await provider1.ReleaseAsync(semaphoreName, "h1");
-        File.ReadAllText(CounterFilePath).ShouldBe("3");
+        Directory.Exists(SemaphoreDirectory).ShouldBeFalse();
+        File.ReadAllText(StripeCounterFilePath).ShouldBe("3");
     }
 
     [Fact]
@@ -103,7 +110,7 @@ public class FileSystemSemaphoreFencingTokenTests : IDisposable
 
         first.ShouldBe(SemaphoreAcquireResult.Success(1));
         second.ShouldBe(SemaphoreAcquireResult.Success(2));
-        File.Exists(CounterFilePath).ShouldBeTrue();
+        File.ReadAllText(StripeCounterFilePath).ShouldBe("2");
     }
 
     [Fact]
