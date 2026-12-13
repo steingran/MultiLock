@@ -85,9 +85,10 @@
       ],
     },
     {
-      description: 'Microsoft.Extensions.* majors follow the target frameworks (one version per TFM in Directory.Packages.props). Add a new major by hand together with its new TFM.',
+      description: 'Microsoft.Extensions.* and Npgsql majors follow the target frameworks (one version per TFM in Directory.Packages.props). Add a new major by hand together with its new TFM.',
       matchPackageNames: [
         '/^Microsoft\\.Extensions\\./',
+        'Npgsql',
       ],
       matchUpdateTypes: [
         'major',
