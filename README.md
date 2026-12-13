@@ -448,7 +448,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 | Azure Blob Storage | The holders blob and the counter blob. |
 | File System | The directory with its lock file and counter file. |
 | ZooKeeper | The parent node of the semaphore. |
-| In-Memory | One entry in memory, until the process stops. |
+| In-Memory | Nothing. The token comes from one counter for all names. A key whose holders expired without a release keeps one entry in memory until it is acquired again. |
 
 For a large number of keys, prefer PostgreSQL, SQL Server or Consul. With the other providers, clean up old entries only if you do not use fencing tokens: without the counter, the tokens of a key start again at 1.
 
@@ -1171,7 +1171,7 @@ The token is `long?`. It is `null` when the provider cannot give a correct token
 | File System | Yes | Counter file `.fencing-token` in the directory of the semaphore |
 | Consul | Yes | Raft index of the write that acquired the holder key |
 | ZooKeeper | Yes | `czxid` (transaction ID of the create operation) of the holder node |
-| In-Memory | Yes, in one process | Counter in the provider instance; it starts again when the process restarts |
+| In-Memory | Yes, in one process | One counter for all names in the provider instance; it starts again when the process restarts |
 | Your own `ISemaphoreProvider` | Only if it also implements `IFencingTokenSemaphoreProvider` | |
 
 Notes:
