@@ -105,6 +105,7 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 - **Leader Election**: First-to-acquire becomes leader strategy with automatic failover
 - **Distributed Semaphores**: Control concurrent access with configurable slot limits
 - **Distributed Lock**: A semaphore with one slot lets only one instance do the work at a time
+- **Locks on Runtime Keys**: A lock or semaphore for each order, tenant or file, with keys that are known only at run time
 - **Heartbeat Monitoring**: Automatic health monitoring and failover
 - **Resilient Design**: Handles transient and persistent failures gracefully
 - **Thread-Safe**: All operations are thread-safe
@@ -368,6 +369,106 @@ public class NightlyReportJob
 ```
 
 The locks are independent: to acquire or release one lock does not change the others. See [Multiple Semaphores](#multiple-semaphores) for the details.
+
+### Locks on Runtime Keys
+
+Use a semaphore factory when the name of the lock is known only at run time, for example one lock for each order (`order:123`), each tenant or each file. Register one factory for each kind of lock. The factory gives each key its own semaphore:
+
+```csharp
+builder.Services.AddPostgreSqlSemaphoreFactory("orders", connectionString, options =>
+{
+    options.MaxCount = 1; // One holder for each key (the default): a lock on each key
+});
+```
+
+Inject the factory with `[FromKeyedServices(name)]`. Each successful acquisition returns a `SemaphoreLease`. Dispose the lease to release the key:
+
+```csharp
+public class OrderProcessor
+{
+    private readonly ISemaphoreFactory _locks;
+
+    public OrderProcessor([FromKeyedServices("orders")] ISemaphoreFactory locks)
+    {
+        _locks = locks;
+    }
+
+    public async Task ProcessAsync(int orderId, CancellationToken cancellationToken)
+    {
+        await using SemaphoreLease? lease = await _locks.TryAcquireAsync(
+            $"order:{orderId}", TimeSpan.FromSeconds(10), cancellationToken);
+
+        if (lease is null)
+            return; // Another caller holds the lock on this order
+
+        // Stop the work if the lease is lost
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.LostToken);
+
+        await SaveOrderAsync(orderId, lease.FencingToken, work.Token);
+    } // The lock on this order is released here
+}
+```
+
+| Method | Result |
+|--------|--------|
+| `TryAcquireAsync(key)` | Makes one attempt. Returns a lease, or `null` when all slots of the key are held. |
+| `TryAcquireAsync(key, timeout)` | Waits at most `timeout`. Returns a lease, or `null` when the timeout expired. `TimeSpan.Zero` makes one attempt. |
+| `AcquireAsync(key)` | Waits until it gets a lease or the token is cancelled. |
+| `GetSemaphoreInfoAsync(key)` | Returns the current holders of the key. |
+| `GetSemaphoreName(key)` | Returns the name of the key in the store. |
+
+The acquire methods throw the exception of the provider when the store cannot be reached after `MaxRetryAttempts` retries. Thus `null` always means that the key is busy.
+
+How the factory works:
+
+- **One lease for each acquisition.** A lease belongs to the caller that got it, not to the service instance. Callers in the same process do not share a lease. A lease is not re-entrant: a caller that holds a key and asks for the same key again waits like any other caller.
+- **The lease renews itself.** While the lease exists, it sends a heartbeat every `HeartbeatInterval`. If the store reports that the slot is gone, or no heartbeat succeeded for `HeartbeatTimeout`, the lease cancels `LostToken` and sets `IsLost`. As with every lock, that can be later than the first write of a new holder: use `FencingToken` to protect writes. See [Protect Writes with the Fencing Token](#protect-writes-with-the-fencing-token).
+- **Waiting in the process.** Callers in one process that want the same key wait in the process, not in the store. When a lease is released, the next caller in the process continues at once. While another process holds the key, one caller tries again every `AcquisitionInterval` (default 500 ms, with a random part of up to 20 percent).
+- **No state for unused keys.** The factory keeps state only for keys that a caller holds or waits for. It is a singleton and is not a hosted service. You can inject it into scoped and transient services. When the application stops, the factory releases the leases that are not disposed.
+- **Always dispose the lease.** A lease that is not disposed keeps its key until the application stops.
+
+#### Keys and Names in the Store
+
+The factory turns each key into a semaphore name: `{factory name}.{key}`. Letters, digits, `_` and `-` stay as they are. Each other character becomes `.` and its UTF-8 bytes in hex, so `order:123` in the factory `orders` is `orders.order.3A123`. Two different keys never get the same name. A key whose name would be longer than 200 characters gets a name with a SHA-256 hash. Use `GetSemaphoreName(key)` to find a key in the store.
+
+- The factory name may contain only letters, digits, `_` and `-`. Two factories never share a name in the store.
+- Do not give a named semaphore (`AddKeyed...Semaphore`) a `SemaphoreName` that starts with the name of a factory and a period: it would share a semaphore with a key of the factory.
+- Some stores compare names without case: SQL Server with its default collation, and the File System provider on Windows and macOS. There, `Order-A` and `order-a` are one lock. This is safe, but a caller that holds one of these keys and asks for the other one waits for itself. Use keys in one case.
+- All instances of the application must use the same factory name and the same `MaxCount` for a kind of lock.
+
+#### What Stays in the Store
+
+A key that is released leaves no holder in the store. Some providers keep a fencing token counter, a directory or a node for each name that was ever used, so that the token of a later acquisition is larger. With many different keys (for example one for each order), this grows without a limit:
+
+| Provider | What stays for each key that was used |
+|----------|---------------------------------------|
+| PostgreSQL, SQL Server | Nothing. The token comes from one identity column for all names. |
+| Consul | Nothing. The token is the Raft index of the write. |
+| Redis | The counter key `{prefix:name}:fencing`. |
+| Azure Blob Storage | The holders blob and the counter blob. |
+| File System | The directory with its lock file and counter file. |
+| ZooKeeper | The parent node of the semaphore. |
+| In-Memory | One entry in memory, until the process stops. |
+
+For a large number of keys, prefer PostgreSQL, SQL Server or Consul. With the other providers, clean up old entries only if you do not use fencing tokens: without the counter, the tokens of a key start again at 1.
+
+#### Semaphore Factory Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `Name` | The namespace of the keys in the store | The name of the registration |
+| `MaxCount` | Maximum concurrent holders of each key | 1 |
+| `HolderId` | The first part of the holder ID of each lease. Each lease adds a unique suffix. | Machine name and a random value |
+| `HeartbeatInterval` | How often a lease renews its slot | 10 seconds |
+| `HeartbeatTimeout` | Time before a slot that is not renewed expires | 30 seconds |
+| `AcquisitionInterval` | How often a waiting caller tries again while another process holds the key | 500 ms |
+| `MaxRetryAttempts` | Retry attempts for transient failures | 3 |
+| `RetryBaseDelay` | Base delay between retries | 100ms |
+| `RetryMaxDelay` | Maximum delay between retries | 5 seconds |
+| `Metadata` | Metadata to store with each lease | Empty |
+| `EnableDetailedLogging` | Log each acquisition and release at debug level | false |
+
+Every provider has an `Add...SemaphoreFactory` method (`AddInMemorySemaphoreFactory`, `AddRedisSemaphoreFactory`, `AddSqlServerSemaphoreFactory` and so on). Each factory has its own provider instance and its own provider options. To use your own provider, call `AddSemaphoreFactory<TProvider>(name)` or `AddSemaphoreFactory(name, serviceProvider => ...)`.
 
 ### Limits
 
@@ -1186,7 +1287,7 @@ Every provider has `AddKeyed...Semaphore` methods (`AddKeyedInMemorySemaphore`, 
 
 You can use one unkeyed semaphore (`AddXxxSemaphore`, injected as plain `ISemaphoreService`) together with any number of named semaphores. Options for the unkeyed semaphore do not apply to the named semaphores.
 
-> **Note:** A second named semaphore with the same name throws an `InvalidOperationException`. The names must be known at startup. A lock on a key that is known only at run time (for example `order:123`) is not supported.
+> **Note:** A second named semaphore with the same name throws an `InvalidOperationException`. The names must be known at startup. For a lock on a key that is known only at run time (for example `order:123`), use a semaphore factory: see [Locks on Runtime Keys](#locks-on-runtime-keys).
 
 ### Semaphore vs Leader Election
 

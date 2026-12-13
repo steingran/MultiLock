@@ -430,6 +430,58 @@ public static class ZooKeeperServiceCollectionExtensions
             configureSemaphoreOptions);
     }
 
+    // Semaphore Factory Methods
+
+    /// <summary>
+    /// Adds a ZooKeeper semaphore factory to the dependency injection container: semaphores on keys that are known
+    /// only at run time, for example a lock on <c>order:123</c>. The factory gets its own provider and its own
+    /// provider options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the factory. Resolve the factory with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreFactory"/>.
+    /// The name is also the namespace of its keys in the store: the key <c>123</c> of the factory <c>orders</c> is the
+    /// semaphore <c>orders.123</c>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the ZooKeeper options of this factory.</param>
+    /// <param name="configureFactoryOptions">An action to configure the options of this factory.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a factory with the same name is already registered.</exception>
+    public static IServiceCollection AddZooKeeperSemaphoreFactory(
+        this IServiceCollection services,
+        string name,
+        Action<ZooKeeperSemaphoreOptions> configureOptions,
+        Action<SemaphoreFactoryOptions>? configureFactoryOptions = null)
+    {
+        return services.AddSemaphoreFactory<ZooKeeperSemaphoreProvider, ZooKeeperSemaphoreOptions>(name, configureOptions, configureFactoryOptions);
+    }
+
+    /// <summary>
+    /// Adds a ZooKeeper semaphore factory to the dependency injection container: semaphores on keys that are known
+    /// only at run time, for example a lock on <c>order:123</c>.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the factory. Resolve the factory with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreFactory"/>.
+    /// The name is also the namespace of its keys in the store: the key <c>123</c> of the factory <c>orders</c> is the
+    /// semaphore <c>orders.123</c>.
+    /// </param>
+    /// <param name="connectionString">The ZooKeeper connection string.</param>
+    /// <param name="configureFactoryOptions">An action to configure the options of this factory.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a factory with the same name is already registered.</exception>
+    public static IServiceCollection AddZooKeeperSemaphoreFactory(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<SemaphoreFactoryOptions>? configureFactoryOptions = null)
+    {
+        return services.AddZooKeeperSemaphoreFactory(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureFactoryOptions);
+    }
+
     private static ZooKeeperSemaphoreProvider CreateKeyedSemaphoreProvider(IServiceProvider serviceProvider, string name)
     {
         ZooKeeperSemaphoreOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<ZooKeeperSemaphoreOptions>>().Get(name);
