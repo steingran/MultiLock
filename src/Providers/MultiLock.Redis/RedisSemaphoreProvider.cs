@@ -13,9 +13,9 @@ namespace MultiLock.Redis;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Fencing tokens come from a counter key per semaphore (<c>{prefix:name}:fencing</c>) that the
-/// acquire script increments with <c>INCR</c> in the same atomic script that adds the holder. The
-/// key has no expiry and stays when the semaphore has no holders.
+/// The acquire script increments one persistent counter per key prefix and Redis Cluster slot.
+/// The first new acquisition for a name migrates its old counter. Stop all old writers before
+/// upgrading because they cannot read the shared counter.
 /// </para>
 /// <para>
 /// The counter is only as durable as the Redis deployment. If Redis loses the key (no persistence,
@@ -105,7 +105,8 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
             IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
-            string fencingKey = GetFencingKey(semaphoreName);
+            string fencingKey = RedisFencingKeys.Counter(options.KeyPrefix, semaphoreName);
+            string legacyKey = $"{{{options.KeyPrefix}:{semaphoreName}}}:fencing";
             double now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
             double expiryTime = now - slotTimeout.TotalMilliseconds;
 
@@ -123,8 +124,9 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
                 -- Collect and remove expired holders, then also purge their hash data
                 local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
                 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-                if #expired > 0 then
-                    redis.call('HDEL', KEYS[2], unpack(expired))
+                -- Bound the number of arguments to unpack for large semaphores.
+                for i = 1, #expired, 1000 do
+                    redis.call('HDEL', KEYS[2], unpack(expired, i, math.min(i + 999, #expired)))
                 end
 
                 -- Check if holder already exists
@@ -156,8 +158,25 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
                     return {0}
                 end
 
-                -- Add new holder with the next fencing token of this semaphore
-                local token = string.format('%.0f', redis.call('INCR', KEYS[3]))
+                -- Compare non-negative decimal strings exactly, even above 2^53.
+                local function greater(a, b)
+                    return #a > #b or (#a == #b and a > b)
+                end
+                local legacy = redis.call('GET', KEYS[4])
+                if legacy then
+                    -- The old script could round the returned token up to a Lua double.
+                    local issued = string.format('%.0f', tonumber(legacy))
+                    if greater(issued, legacy) then legacy = issued end
+                    local current = redis.call('GET', KEYS[3])
+                    if not current or greater(legacy, current) then
+                        redis.call('SET', KEYS[3], legacy)
+                    end
+                end
+
+                -- GET returns the exact decimal string. INCR returns a Lua number.
+                redis.call('INCR', KEYS[3])
+                local token = redis.call('GET', KEYS[3])
+                if legacy then redis.call('DEL', KEYS[4]) end
                 local holderData = cjson.decode(ARGV[4])
                 holderData['FencingToken'] = token
                 redis.call('ZADD', KEYS[1], ARGV[3], ARGV[2])
@@ -173,7 +192,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
             string holderDataJson = JsonSerializer.Serialize(holderData);
 
             RedisResult result = await database.ScriptEvaluateAsync(script,
-                [holdersKey, dataKey, fencingKey],
+                [holdersKey, dataKey, fencingKey, legacyKey],
                 [expiryTime, holderId, now, holderDataJson, maxCount]);
 
             var parts = (RedisResult[])result!;
@@ -458,7 +477,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
         return connection.GetDatabaseAsync(options.Database);
     }
 
-    // The "{prefix:name}" hash tag forces both of a semaphore's keys into the same Redis Cluster
+    // The "{prefix:name}" hash tag forces a semaphore's per-name keys into the same Redis Cluster
     // hash slot. Without it, the holders and data keys hash to different slots and every multi-key
     // Lua script (acquire/release/heartbeat) fails with CROSSSLOT on clustered deployments.
     // Harmless on standalone Redis, where the braces are just part of the key name.
@@ -470,13 +489,6 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
     private string GetDataKey(string semaphoreName)
     {
         return $"{{{options.KeyPrefix}:{semaphoreName}}}:data";
-    }
-
-    // The counter for fencing tokens. It has the same hash tag as the other keys of the semaphore,
-    // no expiry, and it is not deleted when the last holder releases its slot.
-    private string GetFencingKey(string semaphoreName)
-    {
-        return $"{{{options.KeyPrefix}:{semaphoreName}}}:fencing";
     }
 
     private static long? ParseFencingToken(string? value)

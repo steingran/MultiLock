@@ -444,7 +444,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 |----------|---------------------------------------|
 | PostgreSQL, SQL Server | Nothing. The token comes from one identity column for all names. |
 | Consul | Nothing. The token is the Raft index of the write. |
-| Redis | The counter key `{prefix:name}:fencing`. |
+| Redis | Nothing per name after release. Up to 16,384 counters per prefix are shared across names. |
 | Azure Blob Storage | The holders blob and the counter blob. |
 | File System | The directory with its lock file and counter file. |
 | ZooKeeper | The parent node of the semaphore. |
@@ -831,6 +831,14 @@ builder.Services.AddRedisLeaderElection(
 
 The Redis provider uses `LeaseDuration` in place of `LeaderElectionOptions.LockTimeout`; `LockTimeout` has no effect on this provider.
 
+#### Redis semaphore storage and upgrades
+
+The semaphore provider keeps one counter per prefix and Redis Cluster slot, even on standalone Redis. The key is `{tag}:prefix:fencing`, where `tag` is the smallest non-negative decimal integer without leading zeros whose UTF-8 bytes hash to the same slot as `prefix:name` (CRC16/XMODEM modulo 16,384). This keeps all keys in the acquire script in one slot. Names in the same slot can see gaps in their tokens. Never delete or expire these counters.
+
+Stop all old writers before upgrading. The first new acquisition for each name advances past both the shared counter and the old `{prefix:name}:fencing` counter, then deletes the old key atomically. Old keys for names never acquired again remain. Mixed versions and downgrades are unsafe because an old writer can recreate a deleted counter at 1.
+
+Redis removes the holders sorted set and data hash when the last holder is removed. An acquisition cleans up expired holders. If a holder crashes and nobody tries to acquire that name again, its entries remain until cleanup runs.
+
 ### Azure Blob Storage Provider
 
 ```csharp
@@ -1166,7 +1174,7 @@ The token is `long?`. It is `null` when the provider cannot give a correct token
 |----------|-------|--------|
 | SQL Server | Yes | Identity column `FencingToken` of the holders table |
 | PostgreSQL | Yes | Identity column `fencing_token` of the semaphore table |
-| Redis | Yes | Counter key `{prefix:name}:fencing`, incremented with `INCR` in the acquire script |
+| Redis | Yes | [One counter per prefix and cluster slot](#redis-semaphore-storage-and-upgrades), incremented with `INCR` in the acquire script |
 | Azure Blob Storage | Yes | Counter blob `{name}.fencing-token`, incremented with a conditional write (ETag) |
 | File System | Yes | Counter file `.fencing-token` in the directory of the semaphore |
 | Consul | Yes | Raft index of the write that acquired the holder key |
