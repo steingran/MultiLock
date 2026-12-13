@@ -438,19 +438,19 @@ The factory turns each key into a semaphore name: `{factory name}.{key}`. Lowerc
 
 #### What Stays in the Store
 
-A key that is released leaves no holder in the store. Some providers keep a fencing token counter, a directory or a node for each name that was ever used, so that the token of a later acquisition is larger. With many different keys (for example one for each order), this grows without a limit:
+A key that is released leaves no holder in the store, and no provider keeps a counter, a directory or a node for each name that was ever used. The providers that need a fencing token counter share a fixed number of counters among all names, so the store does not grow with the number of different keys (for example one for each order):
 
 | Provider | What stays for each key that was used |
 |----------|---------------------------------------|
 | PostgreSQL, SQL Server | Nothing. The token comes from one identity column for all names. |
 | Consul | Nothing. The token is the Raft index of the write. |
-| Redis | The counter key `{prefix:name}:fencing`. |
+| Redis | Nothing per name after release. Up to 16,384 counters per prefix are shared across names. |
 | Azure Blob Storage | Nothing. The last release deletes the holders blob. The token comes from 256 counter blobs that all names share. |
 | File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and a cleanup that an acquisition starts, at most once in five minutes, removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
 | ZooKeeper | Nothing after the last release. A connected provider checks for empty parents once a minute, including those left by expired sessions and older versions. Reserve `RootPath` for semaphores. |
 | In-Memory | One entry in memory, until the process stops. |
 
-For a large number of keys, prefer PostgreSQL, SQL Server or Consul. With the other providers, clean up old entries only if you do not use fencing tokens: without the counter, the tokens of a key start again at 1.
+Earlier versions of the Redis, Azure Blob Storage and File System providers kept a counter for each name. The first acquisition of a name after the upgrade moves that counter into the shared counters, so tokens never go back. Old counters of names that are not acquired again stay; delete them only if you do not need the tokens of those names to continue. Stop all instances of the earlier version before the new version uses the same store: an earlier version does not know the shared counters and can give a smaller token.
 
 #### Semaphore Factory Options
 
@@ -833,6 +833,14 @@ builder.Services.AddRedisLeaderElection(
 
 The Redis provider uses `LeaseDuration` in place of `LeaderElectionOptions.LockTimeout`; `LockTimeout` has no effect on this provider.
 
+#### Redis semaphore storage and upgrades
+
+The semaphore provider keeps one counter per prefix and Redis Cluster slot, even on standalone Redis. The key is `{tag}:prefix:fencing`, where `tag` is the smallest non-negative decimal integer without leading zeros whose UTF-8 bytes hash to the same slot as `prefix:name` (CRC16/XMODEM modulo 16,384). This keeps all keys in the acquire script in one slot. Names in the same slot can see gaps in their tokens. Never delete or expire these counters.
+
+Stop all old writers before upgrading. The first new acquisition for each name advances past both the shared counter and the old `{prefix:name}:fencing` counter, then deletes the old key atomically. Old keys for names never acquired again remain. Mixed versions and downgrades are unsafe because an old writer can recreate a deleted counter at 1.
+
+Redis removes the holders sorted set and data hash when the last holder is removed. An acquisition cleans up expired holders. If a holder crashes and nobody tries to acquire that name again, its entries remain until cleanup runs.
+
 ### Azure Blob Storage Provider
 
 ```csharp
@@ -1174,7 +1182,7 @@ The token is `long?`. It is `null` when the provider cannot give a correct token
 |----------|-------|--------|
 | SQL Server | Yes | Identity column `FencingToken` of the holders table |
 | PostgreSQL | Yes | Identity column `fencing_token` of the semaphore table |
-| Redis | Yes | Counter key `{prefix:name}:fencing`, incremented with `INCR` in the acquire script |
+| Redis | Yes | [One counter per prefix and cluster slot](#redis-semaphore-storage-and-upgrades), incremented with `INCR` in the acquire script |
 | Azure Blob Storage | Yes | One of 256 shared counter blobs `fencing-token-buckets/000`-`255` (selected by a hash of the name), incremented with a conditional write (ETag) |
 | File System | Yes | Counter file `~stripes/NNN.fencing-token`, shared by the names of one of 256 stripes |
 | Consul | Yes | Raft index of the write that acquired the holder key |
@@ -1190,8 +1198,8 @@ Notes:
 - **Existing SQL Server and PostgreSQL tables:** with `AutoCreateTable = true` the provider adds the column the first time it runs. If `AutoCreateTable` is `false`, or the account is not permitted to change the table, the provider works as before and the token is `null`. To add the column yourself, run `ALTER TABLE [dbo].[SemaphoreHolders] ADD FencingToken BIGINT IDENTITY(1,1) NOT NULL` (SQL Server) or `ALTER TABLE public.semaphore_holders ADD COLUMN fencing_token BIGINT GENERATED BY DEFAULT AS IDENTITY` (PostgreSQL), with your schema and table names.
 - **Slots that an earlier version acquired** have no token (SQL tables excepted: the new column gives them one). The token is `null` until the slot is released and acquired again. Update all instances before you rely on tokens: an instance with an earlier version acquires slots without a token.
 - **A token belongs to an acquisition by one holder ID.** Each instance must have its own `HolderId` (the default is unique for each service instance). Two instances with the same `HolderId` are one holder for the store: they share the slot and the token, and the lock does not separate them. For the same reason, if the service reports a lost slot while its record in the store was not expired (for example after repeated write conflicts in Azure Blob Storage), the next acquisition renews that record and has the same token. This is safe with `MaxCount = 1`: no other holder acquired the lock in between.
-- **Do not set a counter back.** Do not delete the Redis counter key, the counter blob or the counter file, and do not truncate the SQL table or restart its identity. In Redis the counter is only as durable as your Redis: after a data loss, a restore of an old snapshot, or a failover to a replica that did not receive the last increment, tokens can repeat. A Consul datacenter or ZooKeeper ensemble that is built again from empty also starts its index again.
-- If the counter blob or counter file does not contain a number, the provider logs an error, continues to work, and gives `null` as the token until you repair it.
+- **Do not set a counter back.** Do not delete the Redis counter keys, the counter blobs or the counter files, and do not truncate the SQL table or restart its identity. In Redis the counter is only as durable as your Redis: after a data loss, a restore of an old snapshot, or a failover to a replica that did not receive the last increment, tokens can repeat. A Consul datacenter or ZooKeeper ensemble that is built again from empty also starts its index again.
+- If a counter blob or counter file does not contain a number, the provider logs an error, continues to work, and gives `null` as the token until you repair it.
 
 ### Provider-Specific Configuration
 
