@@ -58,7 +58,7 @@ public sealed class ZooKeeperSemaphoreParentTests(ZooKeeperBackend backend)
         {
             string path = $"{root}/abandoned";
             await observer.createAsync(root, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
-            await using var provider = CreateProvider(alreadyRunning ? new FastTimerClock() : TimeProvider.System);
+            await using var provider = CreateProvider(new FastTimerClock());
             await observer.createAsync(path, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
             var owner = CreateClient();
             try

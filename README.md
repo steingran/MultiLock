@@ -447,7 +447,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 | Redis | The counter key `{prefix:name}:fencing`. |
 | Azure Blob Storage | The holders blob and the counter blob. |
 | File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and a cleanup that an acquisition starts, at most once in five minutes, removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
-| ZooKeeper | Nothing after the last release. A connected provider checks for empty parents on startup and every minute, including those left by expired sessions and older versions. Reserve `RootPath` for semaphores. |
+| ZooKeeper | Nothing after the last release. A connected provider checks for empty parents once a minute, including those left by expired sessions and older versions. Reserve `RootPath` for semaphores. |
 | In-Memory | One entry in memory, until the process stops. |
 
 For a large number of keys, prefer PostgreSQL, SQL Server or Consul. With the other providers, clean up old entries only if you do not use fencing tokens: without the counter, the tokens of a key start again at 1.
