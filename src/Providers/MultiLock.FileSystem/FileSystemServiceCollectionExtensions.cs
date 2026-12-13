@@ -148,4 +148,119 @@ public static class FileSystemServiceCollectionExtensions
             options => options.DirectoryPath = directoryPath,
             configureSemaphoreOptions);
     }
+
+    // Keyed Semaphore Methods
+
+    /// <summary>
+    /// Adds a named (keyed) File System semaphore to the dependency injection container.
+    /// Use this to have more than one semaphore in the same application.
+    /// Each named semaphore gets its own provider, its own provider options and its own semaphore options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the File System options of this semaphore.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedFileSystemSemaphore(
+        this IServiceCollection services,
+        string name,
+        Action<FileSystemSemaphoreOptions> configureOptions,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+
+        services.AddKeyedSemaphore(
+            name,
+            serviceProvider => CreateKeyedSemaphoreProvider(serviceProvider, name),
+            configureSemaphoreOptions);
+        services.Configure(name, configureOptions);
+
+        return services;
+    }
+
+    /// <summary>
+    /// Adds a named (keyed) File System semaphore to the dependency injection container with directory path.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the semaphore. Resolve the semaphore with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreService"/>.
+    /// The name is also the default <see cref="SemaphoreOptions.SemaphoreName"/>.
+    /// </param>
+    /// <param name="directoryPath">The directory path where the semaphore files are stored.</param>
+    /// <param name="configureSemaphoreOptions">An action to configure the semaphore options of this semaphore.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a semaphore with the same name is already registered.</exception>
+    public static IServiceCollection AddKeyedFileSystemSemaphore(
+        this IServiceCollection services,
+        string name,
+        string directoryPath,
+        Action<SemaphoreOptions>? configureSemaphoreOptions = null)
+    {
+        return services.AddKeyedFileSystemSemaphore(
+            name,
+            options => options.DirectoryPath = directoryPath,
+            configureSemaphoreOptions);
+    }
+
+    // Semaphore Factory Methods
+
+    /// <summary>
+    /// Adds a File System semaphore factory to the dependency injection container: semaphores on keys that are known
+    /// only at run time, for example a lock on <c>order:123</c>. The factory gets its own provider and its own
+    /// provider options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the factory. Resolve the factory with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreFactory"/>.
+    /// The name is also the namespace of its keys in the store: the key <c>123</c> of the factory <c>orders</c> is the
+    /// semaphore <c>orders.123</c>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the File System options of this factory.</param>
+    /// <param name="configureFactoryOptions">An action to configure the options of this factory.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a factory with the same name is already registered.</exception>
+    public static IServiceCollection AddFileSystemSemaphoreFactory(
+        this IServiceCollection services,
+        string name,
+        Action<FileSystemSemaphoreOptions> configureOptions,
+        Action<SemaphoreFactoryOptions>? configureFactoryOptions = null)
+    {
+        return services.AddSemaphoreFactory<FileSystemSemaphoreProvider, FileSystemSemaphoreOptions>(name, configureOptions, configureFactoryOptions);
+    }
+
+    /// <summary>
+    /// Adds a File System semaphore factory to the dependency injection container: semaphores on keys that are known
+    /// only at run time, for example a lock on <c>order:123</c>.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the factory. Resolve the factory with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreFactory"/>.
+    /// The name is also the namespace of its keys in the store: the key <c>123</c> of the factory <c>orders</c> is the
+    /// semaphore <c>orders.123</c>.
+    /// </param>
+    /// <param name="directoryPath">The directory that holds the semaphore files.</param>
+    /// <param name="configureFactoryOptions">An action to configure the options of this factory.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a factory with the same name is already registered.</exception>
+    public static IServiceCollection AddFileSystemSemaphoreFactory(
+        this IServiceCollection services,
+        string name,
+        string directoryPath,
+        Action<SemaphoreFactoryOptions>? configureFactoryOptions = null)
+    {
+        return services.AddFileSystemSemaphoreFactory(
+            name,
+            options => options.DirectoryPath = directoryPath,
+            configureFactoryOptions);
+    }
+
+    private static FileSystemSemaphoreProvider CreateKeyedSemaphoreProvider(IServiceProvider serviceProvider, string name)
+    {
+        FileSystemSemaphoreOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<FileSystemSemaphoreOptions>>().Get(name);
+        return ActivatorUtilities.CreateInstance<FileSystemSemaphoreProvider>(serviceProvider, Options.Create(options));
+    }
 }

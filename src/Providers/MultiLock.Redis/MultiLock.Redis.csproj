@@ -3,14 +3,18 @@
   <PropertyGroup>
     <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);CopyProjectReferencesToPackage</TargetsForTfmSpecificBuildOutput>
     <PackageId>MultiLock.Redis</PackageId>
-    <Description>Redis provider for MultiLock - Leader Election and Distributed Semaphores framework for distributed systems. This package includes the core MultiLock framework.</Description>
-    <PackageTags>leader-election;distributed-systems;high-availability;failover;semaphore;rate-limiting;redis;cache;in-memory-database</PackageTags>
+    <Description>Redis provider for MultiLock - Leader Election, Distributed Locks and Distributed Semaphores framework for distributed systems. This package includes the core MultiLock framework.</Description>
+    <PackageTags>leader-election;distributed-systems;high-availability;failover;distributed-lock;lock;mutex;distributed-semaphore;semaphore;rate-limiting;redis;cache;in-memory-database</PackageTags>
   </PropertyGroup>
 
     <ItemGroup>
         <PackageReference Include="StackExchange.Redis" />
         <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
         <PackageReference Include="Microsoft.Extensions.Options" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="MultiLock.Tests" />
     </ItemGroup>
 
     <ItemGroup>

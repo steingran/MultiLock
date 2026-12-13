@@ -152,6 +152,17 @@ public class FileSystemSemaphoreIntegrationTests : IAsyncLifetime
         isHoldingAfter.ShouldBeTrue();
     }
 
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes that use the same directory.
+        var options = CreateOptions();
+        using var provider1 = new FileSystemSemaphoreProvider(Options.Create(options), logger);
+        using var provider2 = new FileSystemSemaphoreProvider(Options.Create(options), logger);
+
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(provider1, provider2, "fencing-semaphore");
+    }
+
     private FileSystemSemaphoreOptions CreateOptions() => new()
     {
         DirectoryPath = directoryPath,

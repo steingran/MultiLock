@@ -4,7 +4,7 @@ using Xunit;
 
 namespace MultiLock.Tests;
 
-public class ZooKeeperSemaphoreNodeOrderingTests
+public class ZooKeeperSequentialNodeTests
 {
     [Theory]
     [InlineData("holder1-0000000000", 0)]
@@ -13,7 +13,7 @@ public class ZooKeeperSemaphoreNodeOrderingTests
     [InlineData("my-holder.01-0000000005", 5)]
     public void GetSequenceNumber_WithSequentialNodeName_ReturnsSequenceSuffix(string nodeName, long expected)
     {
-        ZooKeeperSemaphoreProvider.GetSequenceNumber(nodeName).ShouldBe(expected);
+        ZooKeeperSequentialNode.GetSequenceNumber(nodeName).ShouldBe(expected);
     }
 
     [Theory]
@@ -26,7 +26,7 @@ public class ZooKeeperSemaphoreNodeOrderingTests
     [InlineData("holder-42 ")]
     public void GetSequenceNumber_WithUnparsableName_SortsLast(string nodeName)
     {
-        ZooKeeperSemaphoreProvider.GetSequenceNumber(nodeName).ShouldBe(long.MaxValue);
+        ZooKeeperSequentialNode.GetSequenceNumber(nodeName).ShouldBe(long.MaxValue);
     }
 
     [Fact]
@@ -37,7 +37,7 @@ public class ZooKeeperSemaphoreNodeOrderingTests
         // maxCount ahead of an established holder; sequence order must win.
         var children = new List<string> { "aaa-0000000002", "zzz-0000000001" };
 
-        List<string> sorted = children.OrderBy(ZooKeeperSemaphoreProvider.GetSequenceNumber).ToList();
+        List<string> sorted = ZooKeeperSequentialNode.OrderByCreation(children);
 
         sorted.ShouldBe(new[] { "zzz-0000000001", "aaa-0000000002" });
     }
@@ -52,8 +52,30 @@ public class ZooKeeperSemaphoreNodeOrderingTests
             "web-worker-1-0000000002"
         };
 
-        List<string> sorted = children.OrderBy(ZooKeeperSemaphoreProvider.GetSequenceNumber).ToList();
+        List<string> sorted = ZooKeeperSequentialNode.OrderByCreation(children);
 
         sorted.ShouldBe(new[] { "api-node-1-0000000001", "web-worker-1-0000000002", "web-worker-2-0000000003" });
+    }
+
+    [Fact]
+    public void OrderByCreation_ElectionNodes_PutsFirstCreatorFirst_NotLowestParticipantId()
+    {
+        // Issue #219: "p-5" created its election node first, then "p-0". A sort by name puts
+        // "p-0" first, so both participants believed they were the leader.
+        var children = new List<string> { "p-0-0000000001", "p-5-0000000000" };
+
+        List<string> sorted = ZooKeeperSequentialNode.OrderByCreation(children);
+
+        sorted[0].ShouldBe("p-5-0000000000");
+    }
+
+    [Fact]
+    public void OrderByCreation_WithUnparsableNames_PutsThemLastInStableOrder()
+    {
+        var children = new List<string> { "foreign-b", "holder-0000000007", "foreign-a" };
+
+        List<string> sorted = ZooKeeperSequentialNode.OrderByCreation(children);
+
+        sorted.ShouldBe(new[] { "holder-0000000007", "foreign-a", "foreign-b" });
     }
 }

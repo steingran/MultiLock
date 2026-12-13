@@ -4,6 +4,7 @@ using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -18,6 +19,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
 {
     private readonly AzureBlobStorageLeaderElectionOptions options;
     private readonly ILogger<AzureBlobStorageLeaderElectionProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly BlobServiceClient blobServiceClient;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly Dictionary<string, string> activeLeases = new();
@@ -30,12 +32,32 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
     /// </summary>
     /// <param name="options">The Azure Blob Storage options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public AzureBlobStorageLeaderElectionProvider(
         IOptions<AzureBlobStorageLeaderElectionOptions> options,
         ILogger<AzureBlobStorageLeaderElectionProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AzureBlobStorageLeaderElectionProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public AzureBlobStorageLeaderElectionProvider(
+        IOptions<AzureBlobStorageLeaderElectionOptions> options,
+        ILogger<AzureBlobStorageLeaderElectionProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
@@ -70,8 +92,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             var leaderData = new LeaderData
             {
                 LeaderId = participantId,
-                LeadershipAcquiredAt = DateTimeOffset.UtcNow,
-                LastHeartbeat = DateTimeOffset.UtcNow,
+                LeadershipAcquiredAt = timeProvider.GetUtcNow(),
+                LastHeartbeat = timeProvider.GetUtcNow(),
                 Metadata = new Dictionary<string, string>(metadata)
             };
 
@@ -193,7 +215,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             if (existingData?.LeaderId != participantId)
                 return false;
 
-            existingData.LastHeartbeat = DateTimeOffset.UtcNow;
+            existingData.LastHeartbeat = timeProvider.GetUtcNow();
             existingData.Metadata = new Dictionary<string, string>(metadata);
 
             string json = JsonSerializer.Serialize(existingData);

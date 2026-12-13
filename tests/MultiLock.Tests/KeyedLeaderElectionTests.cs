@@ -3,6 +3,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.FileSystem;
 using MultiLock.InMemory;
 using Shouldly;
@@ -16,6 +17,13 @@ namespace MultiLock.Tests;
 public class KeyedLeaderElectionTests
 {
     private static readonly TimeSpan WaitTimeout = TimeSpan.FromSeconds(10);
+
+    // The heartbeat and election interval of FastTimings.
+    private static readonly TimeSpan Tick = TimeSpan.FromMilliseconds(100);
+
+    // The tests that hand leadership from one instance to another run on this fake clock, so that they
+    // control each election tick instead of waiting for real time to pass.
+    private readonly FakeTimeProvider clock = new();
 
     [Fact]
     public async Task TwoKeyedElections_ShouldEachElectALeader()
@@ -45,7 +53,7 @@ public class KeyedLeaderElectionTests
     {
         // Arrange: two application instances, each with a "scheduler" and a "cleanup" election,
         // all on the same in-memory backend, the way two processes would share a database.
-        using var backend = new InMemoryLeaderElectionProvider(NullLogger<InMemoryLeaderElectionProvider>.Instance);
+        using var backend = new InMemoryLeaderElectionProvider(NullLogger<InMemoryLeaderElectionProvider>.Instance, clock);
 
         using IHost hostA = BuildSharedBackendHost(backend);
         using IHost hostB = BuildSharedBackendHost(backend);
@@ -59,15 +67,16 @@ public class KeyedLeaderElectionTests
         await TestHelpers.WaitForConditionAsync(() => schedulerA.IsLeader && cleanupA.IsLeader, WaitTimeout, CancellationToken.None);
 
         await hostB.StartAsync();
-        await Task.Delay(TimeSpan.FromMilliseconds(500)); // Several election intervals.
+        await clock.RunTicksAsync(LeaseLoopOf(cleanupB), Tick, ticks: 5); // Several election intervals.
         schedulerB.IsLeader.ShouldBeFalse();
         cleanupB.IsLeader.ShouldBeFalse();
 
         // Act: instance A leaves only the "cleanup" election.
         await cleanupA.StopAsync();
 
-        // Assert: instance B takes over "cleanup", and "scheduler" is not affected.
-        await TestHelpers.WaitForConditionAsync(() => cleanupB.IsLeader, WaitTimeout, CancellationToken.None);
+        // Assert: instance B takes over "cleanup" on its next election tick, and "scheduler" is not affected.
+        await clock.AdvanceAndWaitForTickAsync(LeaseLoopOf(cleanupB), Tick);
+        cleanupB.IsLeader.ShouldBeTrue();
         schedulerA.IsLeader.ShouldBeTrue();
         schedulerB.IsLeader.ShouldBeFalse();
         (await backend.GetCurrentLeaderAsync("scheduler"))!.LeaderId.ShouldBe(schedulerA.ParticipantId);
@@ -415,6 +424,7 @@ public class KeyedLeaderElectionTests
         // Arrange: "manual" does not start on its own, "auto" does.
         using IHost host = BuildHost(services =>
         {
+            services.AddSingleton<TimeProvider>(clock);
             services.AddKeyedInMemoryLeaderElection("manual", options =>
             {
                 FastTimings(options);
@@ -428,10 +438,11 @@ public class KeyedLeaderElectionTests
 
         // Act
         await host.StartAsync();
-        await TestHelpers.WaitForConditionAsync(() => auto.IsLeader, WaitTimeout, CancellationToken.None);
-        await Task.Delay(TimeSpan.FromMilliseconds(500)); // Several election intervals.
+        auto.IsLeader.ShouldBeTrue();
+        await clock.RunTicksAsync(LeaseLoopOf(auto), Tick, ticks: 5); // Several election intervals.
 
         // Assert
+        LeaseLoopOf(manual).IsRunning.ShouldBeFalse();
         manual.IsLeader.ShouldBeFalse();
         (await host.Services.GetRequiredKeyedService<ILeaderElectionProvider>("manual").GetCurrentLeaderAsync("manual")).ShouldBeNull();
 
@@ -447,7 +458,7 @@ public class KeyedLeaderElectionTests
     public async Task KeyedElection_StepDown_ShouldOnlyAffectThatElection()
     {
         // Arrange: two application instances on the same backend. Instance A leads both elections.
-        using var backend = new InMemoryLeaderElectionProvider(NullLogger<InMemoryLeaderElectionProvider>.Instance);
+        using var backend = new InMemoryLeaderElectionProvider(NullLogger<InMemoryLeaderElectionProvider>.Instance, clock);
 
         using IHost hostA = BuildSharedBackendHost(backend);
         using IHost hostB = BuildSharedBackendHost(backend);
@@ -464,9 +475,12 @@ public class KeyedLeaderElectionTests
         // Act: instance A steps down from "cleanup" only.
         await cleanupA.StepDownAsync();
 
-        // Assert: instance B takes over "cleanup", A does not try again, and "scheduler" is not affected.
-        await TestHelpers.WaitForConditionAsync(() => cleanupB.IsLeader, WaitTimeout, CancellationToken.None);
-        await Task.Delay(TimeSpan.FromMilliseconds(500)); // Several election intervals.
+        // Assert: instance B takes over "cleanup" on its next election tick, A does not try again, and
+        // "scheduler" is not affected.
+        await clock.AdvanceAndWaitForTickAsync(LeaseLoopOf(cleanupB), Tick);
+        cleanupB.IsLeader.ShouldBeTrue();
+        await clock.RunTicksAsync(LeaseLoopOf(cleanupB), Tick, ticks: 5); // Several election intervals.
+        LeaseLoopOf(cleanupA).IsRunning.ShouldBeFalse();
         cleanupA.IsLeader.ShouldBeFalse();
         schedulerA.IsLeader.ShouldBeTrue();
         schedulerB.IsLeader.ShouldBeFalse();
@@ -503,10 +517,12 @@ public class KeyedLeaderElectionTests
 
     private static void FastTimings(LeaderElectionOptions options)
     {
-        options.HeartbeatInterval = TimeSpan.FromMilliseconds(100);
+        options.HeartbeatInterval = Tick;
         options.LockTimeout = TimeSpan.FromMilliseconds(300);
-        options.ElectionInterval = TimeSpan.FromMilliseconds(100);
+        options.ElectionInterval = Tick;
     }
+
+    private static LeaseLoop LeaseLoopOf(ILeaderElectionService election) => ((LeaderElectionService)election).LeaseLoop;
 
     private static IHost BuildHost(Action<IServiceCollection> configureServices)
     {
@@ -529,10 +545,15 @@ public class KeyedLeaderElectionTests
         options.LockTimeout = TimeSpan.FromSeconds(10);
     }
 
-    private static IHost BuildSharedBackendHost(ILeaderElectionProvider backend)
+    /// <summary>
+    /// Builds an application instance with a "scheduler" and a "cleanup" election on the shared backend. The
+    /// instance runs on the fake clock of the test; create the backend on the same clock.
+    /// </summary>
+    private IHost BuildSharedBackendHost(ILeaderElectionProvider backend)
     {
         return BuildHost(services =>
         {
+            services.AddSingleton<TimeProvider>(clock);
             services.AddKeyedLeaderElection("scheduler", _ => new NonDisposingProvider(backend), SharedBackendTimings);
             services.AddKeyedLeaderElection("cleanup", _ => new NonDisposingProvider(backend), SharedBackendTimings);
         });

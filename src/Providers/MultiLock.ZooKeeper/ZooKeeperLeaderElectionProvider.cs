@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -27,6 +28,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
 {
     private readonly ZooKeeperLeaderElectionOptions options;
     private readonly ILogger<ZooKeeperLeaderElectionProvider> logger;
+    private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly Dictionary<string, string> activeNodes = new();
     private readonly object nodeLock = new();
@@ -41,12 +43,32 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
     /// </summary>
     /// <param name="options">The ZooKeeper options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public ZooKeeperLeaderElectionProvider(
         IOptions<ZooKeeperLeaderElectionOptions> options,
         ILogger<ZooKeeperLeaderElectionProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ZooKeeperLeaderElectionProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public ZooKeeperLeaderElectionProvider(
+        IOptions<ZooKeeperLeaderElectionOptions> options,
+        ILogger<ZooKeeperLeaderElectionProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
     }
@@ -112,9 +134,12 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 }
             }
 
-            // Get all children and check if we're the leader (lowest sequence number)
+            // Get all children and check if we're the leader (lowest sequence number). Order by the
+            // ZooKeeper-assigned sequence suffix, not by the full node name: names are
+            // "{participantId}-{seq}", so a sort by name lets the participant whose ID sorts first
+            // lead while another participant also leads (issue #219).
             ChildrenResult? children = await zooKeeper!.getChildrenAsync(electionPath);
-            var sortedChildren = children.Children.OrderBy(c => c).ToList();
+            List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
 
             // Extract the node name from the created path
             string createdNodeName = createdPath.Substring(createdPath.LastIndexOf('/') + 1);
@@ -242,7 +267,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 return false;
             }
 
-            existingData.LastHeartbeat = DateTimeOffset.UtcNow;
+            existingData.LastHeartbeat = timeProvider.GetUtcNow();
             existingData.Metadata = new Dictionary<string, string>(metadata);
 
             string json = JsonSerializer.Serialize(existingData);
@@ -303,7 +328,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             }
 
             // Get the leader (node with lowest sequence number)
-            var sortedChildren = children.Children.OrderBy(c => c).ToList();
+            List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
             string? leaderNode = sortedChildren[0];
             string leaderPath = $"{electionPath}/{leaderNode}";
 
@@ -530,6 +555,8 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             // Wait for connection to be established using event-based signaling
             TimeSpan connectionTimeout = options.ConnectionTimeout;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            // The connect timeout waits for the network, not for lease time, so it uses real time and
+            // not the injected TimeProvider.
             timeoutCts.CancelAfter(connectionTimeout);
 
             try
@@ -597,8 +624,8 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         var leaderData = new ZooKeeperLeaderData
         {
             LeaderId = participantId,
-            LeadershipAcquiredAt = DateTimeOffset.UtcNow,
-            LastHeartbeat = DateTimeOffset.UtcNow,
+            LeadershipAcquiredAt = timeProvider.GetUtcNow(),
+            LastHeartbeat = timeProvider.GetUtcNow(),
             Metadata = new Dictionary<string, string>(metadata)
         };
 

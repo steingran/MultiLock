@@ -1,5 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using MultiLock.Exceptions;
 using MultiLock.PostgreSQL;
 using Npgsql;
 using Shouldly;
@@ -373,6 +374,195 @@ public class PostgreSqlSemaphoreIntegrationTests : IAsyncLifetime
         {
             // Best-effort cleanup — don't fail the test on teardown errors.
         }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes that use the same table.
+        var options = CreateOptions();
+        using var provider1 = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+        using var provider2 = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(provider1, provider2, semaphoreName);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ConcurrentAcquirers_ShouldGetDistinctTokens()
+    {
+        var options = CreateOptions();
+        using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        const int holders = 10;
+
+        SemaphoreAcquireResult[] results = await Task.WhenAll(Enumerable.Range(0, holders).Select(i => Task.Run(() =>
+            provider.TryAcquireWithFencingTokenAsync(semaphoreName, $"holder-{i}", holders, metadata, TimeSpan.FromMinutes(5)))));
+
+        results.ShouldAllBe(r => r.Acquired && r.FencingToken != null);
+        results.Select(r => r.FencingToken!.Value).Distinct().Count().ShouldBe(holders);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_TableFromEarlierVersion_ShouldAddColumnAndIssueTokens()
+    {
+        // Arrange: the table of version 2.1.0 with one holder in it.
+        await CreateTableOfEarlierVersionAsync();
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        using var provider1 = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+        using var provider2 = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+        // Act: the holder of the earlier version is renewed, and a new holder acquires.
+        SemaphoreAcquireResult renewal = await provider1.TryAcquireWithFencingTokenAsync(
+            semaphoreName, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        SemaphoreAcquireResult newHolder = await provider2.TryAcquireWithFencingTokenAsync(
+            semaphoreName, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+
+        // An INSERT of the earlier version (explicit column list, no token) must still work.
+        await InsertHolderOfEarlierVersionAsync("other-semaphore", "old-insert");
+
+        // Assert: the existing row got a token when the column was added, and a later
+        // acquisition has a larger one.
+        renewal.Acquired.ShouldBeTrue();
+        long oldToken = renewal.FencingToken.ShouldNotBeNull();
+        newHolder.FencingToken.ShouldNotBeNull().ShouldBeGreaterThan(oldToken);
+        (await provider1.GetCurrentCountAsync(semaphoreName, TimeSpan.FromMinutes(5))).ShouldBe(2);
+        (await provider1.IsHoldingAsync("other-semaphore", "old-insert")).ShouldBeTrue();
+
+        await provider1.ReleaseAsync(semaphoreName, "old-holder");
+        await provider2.ReleaseAsync(semaphoreName, "new-holder");
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(provider1, provider2, semaphoreName);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_TableFromEarlierVersionWithoutAutoCreate_ShouldWorkWithoutToken()
+    {
+        // Arrange: the table of version 2.1.0, and a provider that must not change the schema.
+        await CreateTableOfEarlierVersionAsync();
+        var options = CreateOptions();
+        options.AutoCreateTable = false;
+        var metadata = new Dictionary<string, string>();
+        using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+        // Act
+        SemaphoreAcquireResult renewal = await provider.TryAcquireWithFencingTokenAsync(
+            semaphoreName, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        SemaphoreAcquireResult newHolder = await provider.TryAcquireWithFencingTokenAsync(
+            semaphoreName, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        SemaphoreAcquireResult full = await provider.TryAcquireWithFencingTokenAsync(
+            semaphoreName, "third-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        IReadOnlyList<SemaphoreHolder> holders = await provider.GetHoldersAsync(semaphoreName);
+
+        // Assert: the provider works as before and gives no token.
+        renewal.ShouldBe(SemaphoreAcquireResult.Success(null));
+        newHolder.ShouldBe(SemaphoreAcquireResult.Success(null));
+        full.ShouldBe(SemaphoreAcquireResult.NotAcquired);
+        holders.Count.ShouldBe(2);
+        holders.ShouldAllBe(h => h.FencingToken == null);
+        (await provider.UpdateHeartbeatAsync(semaphoreName, "new-holder", metadata)).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenColumnCannotBeAdded_ShouldWorkWithoutToken()
+    {
+        // Arrange: the table of version 2.1.0 with a child table. PostgreSQL refuses to add an
+        // identity column to a table that has child tables, so the ALTER TABLE of the provider
+        // fails, as it does for a role that is not permitted to change the table.
+        await CreateTableOfEarlierVersionAsync();
+        string childTableName = $"{tableName}_child";
+        await ExecuteAsync($"CREATE TABLE {schemaName}.{childTableName} () INHERITS ({schemaName}.{tableName});");
+
+        try
+        {
+            var options = CreateOptions();
+            var metadata = new Dictionary<string, string>();
+            using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+            // Act
+            SemaphoreAcquireResult renewal = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            SemaphoreAcquireResult newHolder = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            SemaphoreAcquireResult full = await provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "third-holder", 2, metadata, TimeSpan.FromMinutes(5));
+            IReadOnlyList<SemaphoreHolder> holders = await provider.GetHoldersAsync(semaphoreName);
+
+            // Assert: the store continues to work, and the provider gives no token.
+            renewal.ShouldBe(SemaphoreAcquireResult.Success(null));
+            newHolder.ShouldBe(SemaphoreAcquireResult.Success(null));
+            full.ShouldBe(SemaphoreAcquireResult.NotAcquired);
+            holders.Count.ShouldBe(2);
+            holders.ShouldAllBe(h => h.FencingToken == null);
+            (await provider.UpdateHeartbeatAsync(semaphoreName, "new-holder", metadata)).ShouldBeTrue();
+        }
+        finally
+        {
+            await ExecuteAsync($"DROP TABLE IF EXISTS {schemaName}.{childTableName};");
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenColumnCheckFails_ShouldThrowAndNotGuess()
+    {
+        // Arrange: the database does not exist, so the check for the column cannot run. With
+        // AutoCreateTable = false this check is the first statement of the provider.
+        var options = CreateOptions();
+        options.AutoCreateTable = false;
+        options.ConnectionString = new NpgsqlConnectionStringBuilder(connectionString)
+        {
+            Database = $"missing_{Guid.NewGuid():N}",
+            Pooling = false
+        }.ConnectionString;
+        using var provider = new PostgreSqlSemaphoreProvider(Options.Create(options), logger);
+
+        // Act & Assert: the provider does not continue without knowing whether tokens are available.
+        SemaphoreProviderException exception = await Should.ThrowAsync<SemaphoreProviderException>(
+            () => provider.TryAcquireWithFencingTokenAsync(
+                semaphoreName, "holder-1", 1, new Dictionary<string, string>(), TimeSpan.FromMinutes(5)));
+        exception.Message.ShouldContain("fencing token column");
+    }
+
+    private static async Task ExecuteAsync(string sql)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    // The DDL that version 2.1.0 ran, and one holder as that version inserted it.
+    private async Task CreateTableOfEarlierVersionAsync()
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $@"
+            CREATE TABLE {schemaName}.{tableName} (
+                semaphore_name VARCHAR(255) NOT NULL,
+                holder_id VARCHAR(255) NOT NULL,
+                acquired_at TIMESTAMPTZ NOT NULL,
+                last_heartbeat TIMESTAMPTZ NOT NULL,
+                metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                PRIMARY KEY (semaphore_name, holder_id)
+            );";
+        await command.ExecuteNonQueryAsync();
+
+        await InsertHolderOfEarlierVersionAsync(semaphoreName, "old-holder");
+    }
+
+    private async Task InsertHolderOfEarlierVersionAsync(string semaphore, string holderId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $@"
+            INSERT INTO {schemaName}.{tableName}
+                (semaphore_name, holder_id, acquired_at, last_heartbeat, metadata)
+            VALUES (@SemaphoreName, @HolderId, now(), now(), '{{}}'::jsonb)";
+        command.Parameters.AddWithValue("@SemaphoreName", semaphore);
+        command.Parameters.AddWithValue("@HolderId", holderId);
+        await command.ExecuteNonQueryAsync();
     }
 
     private PostgreSqlSemaphoreOptions CreateOptions() => new()

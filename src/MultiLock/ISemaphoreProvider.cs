@@ -4,6 +4,11 @@
 /// Defines the contract for distributed semaphore providers.
 /// A distributed semaphore allows a limited number of concurrent holders across multiple processes or machines.
 /// </summary>
+/// <remarks>
+/// A provider that can give a fencing token for each acquired slot also implements
+/// <see cref="IFencingTokenSemaphoreProvider"/>. A provider that implements only this interface
+/// works without fencing tokens.
+/// </remarks>
 public interface ISemaphoreProvider : IDisposable
 {
     /// <summary>

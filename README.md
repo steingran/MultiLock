@@ -15,10 +15,16 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 
 ## Requirements
 
-- **.NET 8.0** or **.NET 10.0**
+- **.NET 10.0** or later (tested on .NET 10 and .NET 11)
 - Supported platforms: Windows, Linux, macOS
 
 ## Breaking Changes
+
+### v3.0.0
+
+- **.NET 8 is no longer supported.** The packages now target `net10.0` only. .NET 8 reached end of support on November 10, 2026. Applications on .NET 10 or .NET 11 use the `net10.0` build.
+
+  **Migration:** upgrade your application to .NET 10 or later. If you must stay on .NET 8, stay on MultiLock 2.x.
 
 ### v2.0.0
 
@@ -60,7 +66,7 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 │                                                                            │
 │  ┌─────────────────────────────────┐  ┌─────────────────────────────────┐  │
 │  │  ILeaderElectionService         │  │  ISemaphoreService              │  │
-│  │  • StartAsync() / StopAsync()   │  │  • AcquireAsync()               │  │
+│  │  • StartAsync() / StopAsync()   │  │  • AcquireScopeAsync()          │  │
 │  │  • IsLeader                     │  │  • TryAcquireAsync()            │  │
 │  │  • GetLeadershipChangesAsync()  │  │  • GetStatusChangesAsync()      │  │
 │  └───────────────┬─────────────────┘  └───────────────┬─────────────────┘  │
@@ -98,6 +104,8 @@ A comprehensive .NET framework for implementing **Leader Election** and **Distri
 - **Multiple Providers**: Support for various storage backends
 - **Leader Election**: First-to-acquire becomes leader strategy with automatic failover
 - **Distributed Semaphores**: Control concurrent access with configurable slot limits
+- **Distributed Lock**: A semaphore with one slot lets only one instance do the work at a time
+- **Locks on Runtime Keys**: A lock or semaphore for each order, tenant or file, with keys that are known only at run time
 - **Heartbeat Monitoring**: Automatic health monitoring and failover
 - **Resilient Design**: Handles transient and persistent failures gracefully
 - **Thread-Safe**: All operations are thread-safe
@@ -224,6 +232,259 @@ public class MyBackgroundService : BackgroundService
 }
 ```
 
+## Distributed Lock
+
+MultiLock gives you a distributed lock: a [distributed semaphore](#distributed-semaphores) with `MaxCount = 1`, which is the default. Only one instance of your application can hold the lock at a time. All instances that use the same backend and the same `SemaphoreName` compete for the same lock.
+
+### 1. Register the Lock
+
+```csharp
+using MultiLock;
+using MultiLock.PostgreSQL;
+
+builder.Services.AddPostgreSqlSemaphore(
+    connectionString,
+    options =>
+    {
+        options.SemaphoreName = "nightly-report"; // The name of the lock
+        options.MaxCount = 1;                     // One holder (the default)
+        options.AutoStart = false;                // Acquire only when your code asks for the lock
+    });
+```
+
+Set `AutoStart = false`. Then the service acquires the lock only when your code asks for it, and does not acquire it again after you release it. With the default (`AutoStart = true`), the service holds the lock for as long as it runs. Every provider has an `Add...Semaphore` method; see [Provider-Specific Configuration](#provider-specific-configuration-1).
+
+### 2. Acquire the Lock, Do the Work, Release the Lock
+
+`AcquireScopeAsync()` makes one attempt. It returns a scope when the caller gets the lock, and `null` when another instance, or another caller in this instance, holds it. The lock is released when the scope is disposed.
+
+```csharp
+public class NightlyReportJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public NightlyReportJob(ISemaphoreService semaphore)
+    {
+        _lock = semaphore;
+    }
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+
+        if (scope is null)
+            return; // Another instance holds the lock and does the work
+
+        await CreateReportAsync(cancellationToken);
+    } // The lock is released here
+}
+```
+
+To wait for the lock, use `WaitForSlotAsync()` with a timeout and release the lock with `ReleaseAsync()`:
+
+```csharp
+if (!await _lock.WaitForSlotAsync(TimeSpan.FromSeconds(30), cancellationToken))
+    return; // This instance did not get the lock in 30 seconds
+
+try
+{
+    await CreateReportAsync(cancellationToken);
+}
+finally
+{
+    // Do not pass the caller's token: the lock must also be released after a cancellation
+    await _lock.ReleaseAsync(CancellationToken.None);
+}
+```
+
+`TryAcquireAsync()` with `ReleaseAsync()` in a `finally` block works the same way as `AcquireScopeAsync()`. `WaitForSlotAsync()` tries again every `AcquisitionInterval` (default 5 seconds).
+
+### Protect Writes with the Fencing Token
+
+Each time the lock is acquired, it gets a fencing token: a number that is larger than the token of each earlier holder of the same lock. Read the token after you acquired the lock and send it with each write. The resource stores the highest token it has seen and refuses a lower one:
+
+```csharp
+await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+
+if (scope is null)
+    return; // Another instance holds the lock and does the work
+
+long token = scope.FencingToken
+    ?? throw new InvalidOperationException("This provider gives no fencing token.");
+
+// The database does the check and the write in one statement. If a newer holder
+// has written, its token is higher and this UPDATE changes no row.
+int rows = await connection.ExecuteAsync(
+    @"UPDATE reports
+      SET content = @content, last_token = @token
+      WHERE id = @id AND last_token <= @token",
+    new { id, content, token });
+
+if (rows == 0)
+    throw new InvalidOperationException("The lock was lost: a newer holder has written.");
+```
+
+After `WaitForSlotAsync()` or `TryAcquireAsync()`, read the token from `_lock.FencingToken`. Read it one time, immediately after you acquired the lock, and keep the value. [Fencing Tokens](#fencing-tokens) explains the check, the token source of each provider and the cases in which the token is `null`.
+
+### Results
+
+| Result | Meaning |
+|--------|---------|
+| `AcquireScopeAsync()` returns a scope, `TryAcquireAsync()` or `WaitForSlotAsync(timeout)` returns `true` | This instance holds the lock. |
+| `AcquireScopeAsync()` returns `null`, `TryAcquireAsync()` returns `false` | Another instance holds the lock, or another caller in this instance holds it. |
+| `WaitForSlotAsync(timeout)` returns `false` | This caller did not get the lock before the timeout. Another instance or another caller in this instance holds the lock, or the backend cannot be reached. `WaitForSlotAsync()` does not throw when the backend cannot be reached: the service writes a warning to the log and tries again. |
+| `AcquireScopeAsync()` or `TryAcquireAsync()` throws an exception (not `OperationCanceledException`) | The backend cannot be reached. The service first retries `MaxRetryAttempts` times, then throws the exception of the provider. Your code must decide to skip the work or to do it without the lock. |
+
+While this instance holds the lock, the service sends a heartbeat every `HeartbeatInterval` (default 10 seconds). If the instance stops without a release, the lock becomes free after `HeartbeatTimeout` (default 30 seconds).
+
+### More Than One Lock
+
+To use more than one lock in an application, register each lock with a unique name. Use the `AddKeyed...Semaphore` method of the provider. The name is also the `SemaphoreName` of the lock:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlSemaphore("nightly-report", connectionString, options =>
+{
+    options.MaxCount = 1;      // One holder (the default)
+    options.AutoStart = false; // Acquire only when your code asks for the lock
+});
+builder.Services.AddKeyedPostgreSqlSemaphore("data-migration", connectionString, options =>
+{
+    options.MaxCount = 1;
+    options.AutoStart = false;
+});
+```
+
+Inject each lock with `[FromKeyedServices(name)]`, then use it as shown in step 2:
+
+```csharp
+public class NightlyReportJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public NightlyReportJob([FromKeyedServices("nightly-report")] ISemaphoreService semaphore)
+    {
+        _lock = semaphore;
+    }
+}
+```
+
+The locks are independent: to acquire or release one lock does not change the others. See [Multiple Semaphores](#multiple-semaphores) for the details.
+
+### Locks on Runtime Keys
+
+Use a semaphore factory when the name of the lock is known only at run time, for example one lock for each order (`order:123`), each tenant or each file. Register one factory for each kind of lock. The factory gives each key its own semaphore:
+
+```csharp
+builder.Services.AddPostgreSqlSemaphoreFactory("orders", connectionString, options =>
+{
+    options.MaxCount = 1; // One holder for each key (the default): a lock on each key
+});
+```
+
+Inject the factory with `[FromKeyedServices(name)]`. Each successful acquisition returns a `SemaphoreLease`. Dispose the lease to release the key:
+
+```csharp
+public class OrderProcessor
+{
+    private readonly ISemaphoreFactory _locks;
+
+    public OrderProcessor([FromKeyedServices("orders")] ISemaphoreFactory locks)
+    {
+        _locks = locks;
+    }
+
+    public async Task ProcessAsync(int orderId, CancellationToken cancellationToken)
+    {
+        await using SemaphoreLease? lease = await _locks.TryAcquireAsync(
+            $"order:{orderId}", TimeSpan.FromSeconds(10), cancellationToken);
+
+        if (lease is null)
+            return; // Another caller holds the lock on this order
+
+        // Stop the work if the lease is lost
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.LostToken);
+
+        await SaveOrderAsync(orderId, lease.FencingToken, work.Token);
+    } // The lock on this order is released here
+}
+```
+
+| Method | Result |
+|--------|--------|
+| `TryAcquireAsync(key)` | Makes one attempt. Returns a lease, or `null` when all slots of the key are held. |
+| `TryAcquireAsync(key, timeout)` | Waits at most `timeout`. Returns a lease, or `null` when the timeout expired. `TimeSpan.Zero` makes one attempt. |
+| `AcquireAsync(key)` | Waits until it gets a lease or the token is cancelled. |
+| `GetSemaphoreInfoAsync(key)` | Returns the current holders of the key. |
+| `GetSemaphoreName(key)` | Returns the name of the key in the store. |
+
+The acquire methods throw the exception of the provider when the store cannot be reached after `MaxRetryAttempts` retries. Thus `null` always means that the key is busy.
+
+How the factory works:
+
+- **One lease for each acquisition.** A lease belongs to the caller that got it, not to the service instance. Callers in the same process do not share a lease. A lease is not re-entrant: a caller that holds a key and asks for the same key again waits like any other caller.
+- **The lease renews itself.** While the lease exists, it sends a heartbeat every `HeartbeatInterval`. If the store reports that the slot is gone, or no heartbeat succeeded for `HeartbeatTimeout`, the lease cancels `LostToken` and sets `IsLost`. As with every lock, that can be later than the first write of a new holder: use `FencingToken` to protect writes. See [Protect Writes with the Fencing Token](#protect-writes-with-the-fencing-token).
+- **Waiting in the process.** Callers in one process that want the same key wait in the process, not in the store. When a lease is released, the next caller in the process continues at once. While another process holds the key, one caller tries again every `AcquisitionInterval` (default 500 ms, with a random part of up to 20 percent).
+- **No state for unused keys.** The factory keeps state only for keys that a caller holds or waits for. It is a singleton and is not a hosted service. You can inject it into scoped and transient services. When the application stops, the factory releases the leases that are not disposed.
+- **Always dispose the lease.** A lease that is not disposed keeps its key until the application stops.
+
+#### Keys and Names in the Store
+
+The factory turns each key into a semaphore name: `{factory name}.{key}`. Lowercase letters, digits, `_` and `-` stay as they are. Each other character, capital letters included, becomes `.` and its UTF-8 bytes in lowercase hex. So `order:123` in the factory `orders` is `orders.order.3a123`, and `Order-A` is `orders..4frder-.41`. Two different keys never get the same name. A key whose name would be longer than 200 characters gets a name with a SHA-256 hash. Use `GetSemaphoreName(key)` to find a key in the store.
+
+- **Keys are case-sensitive in every store.** `Order-A` and `order-a` are two locks. The names in the store contain no capital letters, so this is also true in stores that compare names without case: SQL Server with a case-insensitive collation, and the File System provider on Windows and macOS. Keys in lowercase give the shortest and most readable names.
+- The factory name may contain only lowercase letters (`a-z`), digits, `_` and `-`. It may not be a device name that Windows reserves (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`): Windows does not allow `con.123` as a directory name. Two factories never share a name in the store.
+- Do not give a named semaphore (`AddKeyed...Semaphore`) a `SemaphoreName` that starts with the name of a factory and a period: it would share a semaphore with a key of the factory.
+- All instances of the application must use the same factory name and the same `MaxCount` for a kind of lock.
+
+#### What Stays in the Store
+
+A key that is released leaves no holder in the store, and no provider keeps a counter, a directory or a node for each name that was ever used. The providers that need a fencing token counter share a fixed number of counters among all names, so the store does not grow with the number of different keys (for example one for each order):
+
+| Provider | What stays for each key that was used |
+|----------|---------------------------------------|
+| PostgreSQL, SQL Server | Nothing. The token comes from one identity column for all names. |
+| Consul | Nothing. The token is the Raft index of the write. |
+| Redis | Nothing per name after release. Up to 16,384 counters per prefix are shared across names. |
+| Azure Blob Storage | Nothing. The last release deletes the holders blob. The token comes from 256 counter blobs that all names share. |
+| File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and a cleanup that an acquisition starts, at most once in five minutes, removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
+| ZooKeeper | Nothing after the last release. A connected provider checks for empty parents once a minute, including those left by expired sessions and older versions. Reserve `RootPath` for semaphores. |
+| In-Memory | Nothing. The token comes from one counter for all names. A key whose holders expired without a release keeps one entry in memory until it is acquired again. |
+
+Earlier versions of the Redis, Azure Blob Storage and File System providers kept a counter for each name. The first acquisition of a name after the upgrade moves that counter into the shared counters, so tokens never go back. Old counters of names that are not acquired again stay; delete them only if you do not need the tokens of those names to continue. Stop all instances of the earlier version before the new version uses the same store: an earlier version does not know the shared counters and can give a smaller token.
+
+#### Semaphore Factory Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `Name` | The namespace of the keys in the store | The name of the registration |
+| `MaxCount` | Maximum concurrent holders of each key | 1 |
+| `HolderId` | The first part of the holder ID of each lease. Each lease adds a unique suffix. | Machine name and a random value |
+| `HeartbeatInterval` | How often a lease renews its slot | 10 seconds |
+| `HeartbeatTimeout` | Time before a slot that is not renewed expires | 30 seconds |
+| `AcquisitionInterval` | How often a waiting caller tries again while another process holds the key | 500 ms |
+| `MaxRetryAttempts` | Retry attempts for transient failures | 3 |
+| `RetryBaseDelay` | Base delay between retries | 100ms |
+| `RetryMaxDelay` | Maximum delay between retries | 5 seconds |
+| `Metadata` | Metadata to store with each lease | Empty |
+| `EnableDetailedLogging` | Log each acquisition and release at debug level | false |
+
+Every provider has an `Add...SemaphoreFactory` method (`AddInMemorySemaphoreFactory`, `AddRedisSemaphoreFactory`, `AddSqlServerSemaphoreFactory` and so on). Each factory has its own provider instance and its own provider options. To use your own provider, call `AddSemaphoreFactory<TProvider>(name)` or `AddSemaphoreFactory(name, serviceProvider => ...)`.
+
+### Limits
+
+- **The lock is not re-entrant, and `ReleaseAsync()` does not know the caller.** The lock keeps out other instances and also other callers in the same instance: while one caller holds the lock, `AcquireScopeAsync()` returns `null` and `TryAcquireAsync()` returns `false` for each other call, and `WaitForSlotAsync()` waits. The service cannot identify callers, so a second acquire call by the caller that holds the lock also fails. `ReleaseAsync()` releases the lock of the instance, also when a different caller acquired it: call it only from the code that acquired the lock, or use `AcquireScopeAsync()`, where the scope releases only the lock that it acquired. This applies with `AutoStart = false`, the setting for a lock. `IsHolding` is the state of the instance and does not tell which caller holds the lock.
+- **The lock can be lost while your code works.** If an instance holds the lock and is paused or loses its connection for longer than `HeartbeatTimeout`, another instance can acquire the lock while the first instance continues its work. The lock alone cannot prevent this. The fencing token is the protection: send `FencingToken` with each write, and let the resource refuse a token that is lower than the highest token it has seen. See [Protect Writes with the Fencing Token](#protect-writes-with-the-fencing-token). `IsHolding` and `GetStatusChangesAsync()` tell you when the service finds that the lock is lost, but that can be later than the first write of the new holder. These limits stay:
+  - The resource must do the check. If it cannot compare and store a number in the same operation as the write, the token does not protect it. Then do not use the lock as the only protection for data that two instances must never write at the same time.
+  - The token can be `null`: with your own provider that does not implement `IFencingTokenSemaphoreProvider`, with a SQL Server or PostgreSQL table to which the provider could not add the token column, and for a lock that an earlier version of MultiLock acquired. The In-Memory provider gives tokens in one process only. See the table and the notes in [Fencing Tokens](#fencing-tokens).
+  - Leader election has no fencing tokens yet ([#200](https://github.com/steingran/MultiLock/issues/200)). If you use a [named election](#multiple-elections) as a lock, the old leader can still write after it lost the leadership.
+
+### When to Use Leader Election Instead
+
+Leader election can do the same "acquire, do the work, release" pattern with `TryAcquireLeadershipAsync()` and `StepDownAsync()`. See [Releasing Leadership and Stepping Down](#releasing-leadership-and-stepping-down). Use it when:
+
+- you want a result that separates "another instance holds the lock" from "the backend cannot be reached" without an exception: see `TryAcquireLeadershipWithResultAsync()` in [Acquiring Leadership on Demand](#acquiring-leadership-on-demand),
+- one instance must do the work for a long time, and another instance must take over when it fails.
+
 ## Multiple Elections
 
 An application can take part in more than one election, for example one for a scheduler and one for a cleanup job, each with its own leader. Register each election with a unique name by using the `AddKeyed...LeaderElection` methods, and inject it with `[FromKeyedServices(name)]`:
@@ -345,7 +606,7 @@ The MultiLock framework is designed to be fully thread-safe and handle concurren
 
 #### Core Service Thread-Safety
 
-- **All public methods are thread-safe**: You can safely call `StartAsync()`, `StopAsync()`, `IsLeaderAsync()`, and other methods from multiple threads concurrently.
+- **All public methods are thread-safe**: You can safely call `StartAsync()`, `StopAsync()`, `GetCurrentLeaderAsync()`, and other methods from multiple threads concurrently.
 - **Internal state protection**: All internal state modifications are protected by appropriate synchronization mechanisms (locks, atomic operations, etc.).
 - **Safe disposal**: The service implements both `IDisposable` and `IAsyncDisposable` with proper coordination to prevent race conditions during shutdown.
 - **Callback coordination**: Timer callbacks (heartbeat and election timers) are coordinated with disposal to prevent `ObjectDisposedException` and ensure clean shutdown.
@@ -429,10 +690,13 @@ Clean failover without split-brain scenarios. Exactly one new leader is elected.
 
 ### Best Practices for Concurrent Usage
 
-1. **Use dependency injection**: Register the service as a singleton to ensure a single instance per application.
+1. **Use dependency injection**: Register the service with `AddLeaderElection<TProvider>` or a provider method such as `AddRedisLeaderElection`. These methods register `ILeaderElectionService` as a singleton, so the application has a single instance.
 
 ```csharp
-services.AddSingleton<ILeaderElectionService, LeaderElectionService>();
+services.AddLeaderElection<InMemoryLeaderElectionProvider>(options =>
+{
+    options.ElectionGroup = "my-service";
+});
 ```
 
 2. **Avoid manual synchronization**: The framework handles all necessary synchronization internally. Don't wrap calls in your own locks.
@@ -492,6 +756,8 @@ await foreach (var change in service.GetLeadershipChangesAsync(cancellationToken
 - Uses file locking for mutual exclusion
 - **Note**: Only suitable for single-machine scenarios
 - File locks are automatically released on process termination
+- Semaphores: a name has a directory only while it has holders. The lock files and fencing token counters are in the `~stripes` directory (256 stripes; a name is put in a stripe by a hash of the name). Do not delete the `~stripes` directory: without the counters, tokens start again at 1. Use the directory only for semaphores of this provider: the cleanup removes subdirectories that have no holder files
+- Semaphores, upgrade from an earlier version: the provider moves the old counter file `.fencing-token` of a name into its stripe counter, so tokens continue to increase. Stop all instances with the earlier version before you start the new version on the same directory: the two versions use different lock files and do not exclude each other
 
 #### Consul Provider
 
@@ -523,7 +789,7 @@ builder.Services.AddSqlServerLeaderElection(
 ### PostgreSQL Provider
 
 ```csharp
-builder.Services.AddPostgreSQLLeaderElection(
+builder.Services.AddPostgreSqlLeaderElection(
     connectionString: "Host=localhost;Database=MyApp;Username=user;Password=password;",
     options =>
     {
@@ -567,6 +833,14 @@ builder.Services.AddRedisLeaderElection(
 
 The Redis provider uses `LeaseDuration` in place of `LeaderElectionOptions.LockTimeout`; `LockTimeout` has no effect on this provider.
 
+#### Redis semaphore storage and upgrades
+
+The semaphore provider keeps one counter per prefix and Redis Cluster slot, even on standalone Redis. The key is `{tag}:prefix:fencing`, where `tag` is the smallest non-negative decimal integer without leading zeros whose UTF-8 bytes hash to the same slot as `prefix:name` (CRC16/XMODEM modulo 16,384). This keeps all keys in the acquire script in one slot. Names in the same slot can see gaps in their tokens. Never delete or expire these counters.
+
+Stop all old writers before upgrading. The first new acquisition for each name advances past both the shared counter and the old `{prefix:name}:fencing` counter, then deletes the old key atomically. Old keys for names never acquired again remain. Mixed versions and downgrades are unsafe because an old writer can recreate a deleted counter at 1.
+
+Redis removes the holders sorted set and data hash when the last holder is removed. An acquisition cleans up expired holders. If a holder crashes and nobody tries to acquire that name again, its entries remain until cleanup runs.
+
 ### Azure Blob Storage Provider
 
 ```csharp
@@ -578,6 +852,12 @@ builder.Services.AddAzureBlobStorageLeaderElection(
         options.HeartbeatInterval = TimeSpan.FromSeconds(10);
     });
 ```
+
+**Semaphore blobs.** The semaphore provider keeps the holders of a semaphore in the blob `{name}.json`. When the last holder is released, the provider deletes the blob (a conditional delete on its ETag, so that a concurrent acquisition is not lost). Fencing tokens come from 256 counter blobs, `fencing-token-buckets/000` to `fencing-token-buckets/255`. The first four bytes of the SHA-256 hash of the name select the counter of a name, so the number of blobs does not grow with the number of names (for example with one lock for each order). Several names share a counter; their tokens still increase for each name. The number of counters and the hash are fixed: do not delete or change the counter blobs.
+
+- **A holder that stops without a release** (a crash) leaves its holders blob until the name is acquired and released again: only an acquisition removes expired holders.
+- **Upgrade from an earlier version.** Earlier versions kept a counter blob `{name}.fencing-token` for each name. The first acquisition of a name after the upgrade sets the counter of the name to at least the value of that blob, issues the token, and then deletes the old blob (only if it did not change in the meantime). If the process stops between the two steps, the old blob stays and the next acquisition does the same again, so tokens never go back. The old blobs of names that are not acquired again stay in the container; you can delete them only if you do not need the tokens of those names to continue.
+- **Rolling upgrade.** Do not run earlier and later versions at the same time if you rely on fencing tokens: stop all instances with the earlier version first. The locks themselves stay correct when both versions run, but an earlier version increments only `{name}.fencing-token`, so its tokens can be lower than tokens that a later version issued for the same name (it starts at 1 again after the later version deleted that blob). An earlier version can also report a failed operation when the later version deletes a holders blob while it reads it; the service tries again.
 
 ### Consul Provider
 
@@ -607,7 +887,7 @@ builder.Services.AddZooKeeperLeaderElection(
 
 **PostgreSQL with Custom Schema and Table:**
 ```csharp
-builder.Services.AddPostgreSQLLeaderElection(options =>
+builder.Services.AddPostgreSqlLeaderElection(options =>
 {
     options.ConnectionString = "Host=localhost;Database=myapp;Username=user;Password=pass";
     options.TableName = "custom_leader_election";
@@ -753,12 +1033,24 @@ builder.Services.AddSemaphore<InMemorySemaphoreProvider>(options =>
 {
     options.SemaphoreName = "api-rate-limiter";
     options.MaxCount = 5;
-    options.HeartbeatInterval = TimeSpan.FromSeconds(30);
-    options.HeartbeatTimeout = TimeSpan.FromSeconds(90);
+
+    // The code below takes a slot for each call and releases it afterwards.
+    options.AutoStart = false;
 });
 
 var app = builder.Build();
 ```
+
+### AutoStart: Hold a Slot or Acquire on Demand
+
+`AutoStart` selects one of two patterns:
+
+- `AutoStart = true` (default): the service acquires a slot when it starts and holds it while it runs. It acquires a slot again after the slot is released or lost. Use this when a limited number of instances may do a type of work.
+- `AutoStart = false`: the service acquires a slot only when you call `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. It keeps the slot with heartbeats until you release it. After the slot is released or lost, the service does not acquire it again by itself. Use this for "acquire, do the work, release".
+
+One service instance holds at most one slot. With `AutoStart = false` the slot belongs to one caller at a time: while one caller holds it, `TryAcquireAsync()` and `AcquireScopeAsync()` from other callers in the same process return `false` and `null`, and `WaitForSlotAsync()` waits until the slot is released. Thus callers in one process run one at a time, also when `MaxCount` is larger than 1. With `AutoStart = true` the slot belongs to the service, and these methods do not exclude concurrent callers in the same process.
+
+The examples below use `AutoStart = false`.
 
 ### Using the Semaphore Service
 
@@ -850,6 +1142,65 @@ await foreach (var change in semaphore.GetStatusChangesAsync(cancellationToken))
 }
 ```
 
+### Fencing Tokens
+
+A slot is a lease that heartbeats keep alive. If a holder is paused or cut off for longer than `HeartbeatTimeout` (a long garbage collection, a frozen container, a slow network call), another instance can acquire the slot while the first holder continues to work. The first holder cannot know this before its next heartbeat. Thus a lock (`MaxCount = 1`) prevents duplicate work in the normal case, but it is not a guarantee by itself that only one holder writes.
+
+A fencing token closes this gap. Each acquisition of a slot gets a number (`long`) that is larger than the number of each earlier acquisition of the same semaphore, in all instances. The number stays the same while heartbeats renew the slot. A new acquisition after a release or after a lost slot gets a new, larger number. Send the token with each write, and let the resource that you protect refuse a write whose token is smaller than the largest token it has stored:
+
+```csharp
+await using SemaphoreAcquisition? slot = await semaphore.AcquireScopeAsync(cancellationToken);
+if (slot == null)
+    return; // another instance holds the lock
+
+long token = slot.FencingToken
+    ?? throw new InvalidOperationException("This provider gives no fencing token.");
+
+// The database does the check and the write in one statement. A holder that lost
+// the lock has a smaller token than the new holder, so its UPDATE changes no row.
+int rows = await connection.ExecuteAsync(
+    @"UPDATE accounts
+      SET balance = @balance, last_token = @token
+      WHERE id = @id AND last_token <= @token",
+    new { id, balance, token });
+
+if (rows == 0)
+    throw new InvalidOperationException("The lock was lost: a newer holder has written.");
+```
+
+Use `last_token <= @token` if one holder makes more than one write, and `last_token < @token` if each acquisition writes one time. The check must be in the resource (a `WHERE` clause, a conditional write, a compare-and-set): a check in your own process has the same problem as the lock.
+
+Where to read the token:
+
+- `SemaphoreAcquisition.FencingToken`, on the scope from `AcquireScopeAsync()`. The scope keeps the token of its own acquisition.
+- `ISemaphoreService.FencingToken` (the same value as `CurrentStatus.FencingToken`), after `TryAcquireAsync()` returned `true` or `WaitForSlotAsync()` completed. Read it one time, immediately after you acquired the slot, and keep the value. It is `null` while the service holds no slot, and after a lost slot is acquired again it is the token of the new acquisition.
+- `SemaphoreHolder.FencingToken`, for each holder in `GetSemaphoreInfoAsync()` (not with Consul).
+
+The token is `long?`. It is `null` when the provider cannot give a correct token; the library does not use a timestamp or another number in its place.
+
+| Provider | Token | Source |
+|----------|-------|--------|
+| SQL Server | Yes | Identity column `FencingToken` of the holders table |
+| PostgreSQL | Yes | Identity column `fencing_token` of the semaphore table |
+| Redis | Yes | [One counter per prefix and cluster slot](#redis-semaphore-storage-and-upgrades), incremented with `INCR` in the acquire script |
+| Azure Blob Storage | Yes | One of 256 shared counter blobs `fencing-token-buckets/000`-`255` (selected by a hash of the name), incremented with a conditional write (ETag) |
+| File System | Yes | Counter file `~stripes/NNN.fencing-token`, shared by the names of one of 256 stripes |
+| Consul | Yes | Raft index of the write that acquired the holder key |
+| ZooKeeper | Yes | `czxid` (transaction ID of the create operation) of the holder node |
+| In-Memory | Yes, in one process | One counter for all names in the provider instance; it starts again when the process restarts |
+| Your own `ISemaphoreProvider` | Only if it also implements `IFencingTokenSemaphoreProvider` | |
+
+Notes:
+
+- Tokens increase, but they are not consecutive. Only compare them; do not expect `n + 1`.
+- Tokens of different semaphore names are not related. Keep one `last_token` for each resource that one semaphore protects.
+- A fencing token is for a lock (`MaxCount = 1`). With a larger `MaxCount` more than one holder writes at the same time, and a token cannot put those writes in order. With Consul and ZooKeeper, two acquisitions that overlap in time can then also complete in the opposite order of their tokens.
+- **Existing SQL Server and PostgreSQL tables:** with `AutoCreateTable = true` the provider adds the column the first time it runs. If `AutoCreateTable` is `false`, or the account is not permitted to change the table, the provider works as before and the token is `null`. To add the column yourself, run `ALTER TABLE [dbo].[SemaphoreHolders] ADD FencingToken BIGINT IDENTITY(1,1) NOT NULL` (SQL Server) or `ALTER TABLE public.semaphore_holders ADD COLUMN fencing_token BIGINT GENERATED BY DEFAULT AS IDENTITY` (PostgreSQL), with your schema and table names.
+- **Slots that an earlier version acquired** have no token (SQL tables excepted: the new column gives them one). The token is `null` until the slot is released and acquired again. Update all instances before you rely on tokens: an instance with an earlier version acquires slots without a token.
+- **A token belongs to an acquisition by one holder ID.** Each instance must have its own `HolderId` (the default is unique for each service instance). Two instances with the same `HolderId` are one holder for the store: they share the slot and the token, and the lock does not separate them. For the same reason, if the service reports a lost slot while its record in the store was not expired (for example after repeated write conflicts in Azure Blob Storage), the next acquisition renews that record and has the same token. This is safe with `MaxCount = 1`: no other holder acquired the lock in between.
+- **Do not set a counter back.** Do not delete the Redis counter keys, the counter blobs or the counter files, and do not truncate the SQL table or restart its identity. In Redis the counter is only as durable as your Redis: after a data loss, a restore of an old snapshot, or a failover to a replica that did not receive the last increment, tokens can repeat. A Consul datacenter or ZooKeeper ensemble that is built again from empty also starts its index again.
+- If a counter blob or counter file does not contain a number, the provider logs an error, continues to work, and gives `null` as the token until you repair it.
+
 ### Provider-Specific Configuration
 
 All providers support semaphores with the same API:
@@ -904,8 +1255,55 @@ builder.Services.AddFileSystemSemaphore(
 | `MaxRetryAttempts` | Retry attempts for transient failures | 3 |
 | `RetryBaseDelay` | Base delay between retries | 100ms |
 | `RetryMaxDelay` | Maximum delay between retries | 5 seconds |
-| `AutoStart` | Start acquiring on service start | true |
+| `AutoStart` | When `true`, the service acquires a slot when it starts, holds it, and acquires it again after a release or loss. When `false`, the service acquires a slot only on `TryAcquireAsync()`, `AcquireScopeAsync()` or `WaitForSlotAsync()`. See [AutoStart](#autostart-hold-a-slot-or-acquire-on-demand). | true |
 | `EnableDetailedLogging` | Enable verbose logging | false |
+
+### Multiple Semaphores
+
+An application can use more than one semaphore, for example one lock for a nightly report and one for a data migration, or a lock and a rate limiter. Register each semaphore with a unique name by using the `AddKeyed...Semaphore` methods, and inject it with `[FromKeyedServices(name)]`:
+
+```csharp
+builder.Services.AddKeyedPostgreSqlSemaphore("nightly-report", connectionString, options =>
+{
+    options.AutoStart = false; // MaxCount is 1 by default: a distributed lock
+});
+builder.Services.AddKeyedPostgreSqlSemaphore("data-migration", connectionString, options =>
+{
+    options.AutoStart = false;
+});
+
+public class MigrationJob
+{
+    private readonly ISemaphoreService _lock;
+
+    public MigrationJob([FromKeyedServices("data-migration")] ISemaphoreService @lock)
+    {
+        _lock = @lock;
+    }
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await using SemaphoreAcquisition? scope = await _lock.AcquireScopeAsync(cancellationToken);
+        if (scope == null)
+            return; // Another instance runs the migration.
+
+        // ...
+    }
+}
+```
+
+Each named semaphore:
+
+- has its own `ISemaphoreService`, provider instance, provider options and `SemaphoreOptions` (a named options instance, so `IOptionsMonitor<SemaphoreOptions>.Get(name)` returns them),
+- runs as its own hosted service,
+- uses its name as the `SemaphoreName`, unless you set `SemaphoreName` in the options,
+- has its own `HolderId` and its own slot: to hold or release one semaphore does not affect the others.
+
+Every provider has `AddKeyed...Semaphore` methods (`AddKeyedInMemorySemaphore`, `AddKeyedRedisSemaphore`, `AddKeyedSqlServerSemaphore` and so on). To use your own provider, call `AddKeyedSemaphore<TProvider>(name)` or `AddKeyedSemaphore(name, serviceProvider => ...)`.
+
+You can use one unkeyed semaphore (`AddXxxSemaphore`, injected as plain `ISemaphoreService`) together with any number of named semaphores. Options for the unkeyed semaphore do not apply to the named semaphores.
+
+> **Note:** A second named semaphore with the same name throws an `InvalidOperationException`. The names must be known at startup. For a lock on a key that is known only at run time (for example `order:123`), use a semaphore factory: see [Locks on Runtime Keys](#locks-on-runtime-keys).
 
 ### Semaphore vs Leader Election
 
@@ -915,6 +1313,7 @@ builder.Services.AddFileSystemSemaphore(
 | Use case | Single leader tasks | Rate limiting, pooling |
 | Failover | Automatic re-election | Slot becomes available |
 | API | `IsLeader` property | `IsHolding` property |
+| Distributed lock | `TryAcquireLeadershipAsync()` with `StepDownAsync()` | `MaxCount = 1` with `AutoStart = false`. See [Distributed Lock](#distributed-lock). |
 
 ## Samples
 

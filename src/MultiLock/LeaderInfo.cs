@@ -49,8 +49,17 @@ public sealed class LeaderInfo
     /// </summary>
     /// <param name="heartbeatTimeout">The maximum allowed time since the last heartbeat.</param>
     /// <returns>True if the leader is healthy; otherwise, false.</returns>
-    public bool IsHealthy(TimeSpan heartbeatTimeout)
+    public bool IsHealthy(TimeSpan heartbeatTimeout) => IsHealthy(heartbeatTimeout, TimeProvider.System);
+
+    /// <summary>
+    /// Determines whether the leader is considered healthy based on the heartbeat timeout, measured with the given clock.
+    /// </summary>
+    /// <param name="heartbeatTimeout">The maximum allowed time since the last heartbeat.</param>
+    /// <param name="timeProvider">The clock to compare <see cref="LastHeartbeat"/> with. Use the clock of the provider.</param>
+    /// <returns>True if the leader is healthy; otherwise, false.</returns>
+    public bool IsHealthy(TimeSpan heartbeatTimeout, TimeProvider timeProvider)
     {
-        return DateTimeOffset.UtcNow - LastHeartbeat <= heartbeatTimeout;
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        return timeProvider.GetUtcNow() - LastHeartbeat <= heartbeatTimeout;
     }
 }

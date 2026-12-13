@@ -84,6 +84,23 @@
         'needs-review',
       ],
     },
+    {
+      description: 'Microsoft.Extensions.* majors follow the target frameworks (one version per TFM in Directory.Packages.props). Add a new major by hand together with its new TFM.',
+      matchPackageNames: [
+        '/^Microsoft\\.Extensions\\./',
+      ],
+      matchUpdateTypes: [
+        'major',
+      ],
+      enabled: false,
+    },
+    {
+      description: 'Microsoft.Data.SqlClient is not tied to a .NET version: keep it out of the microsoft-packages group',
+      matchPackageNames: [
+        'Microsoft.Data.SqlClient',
+      ],
+      groupName: 'sqlclient',
+    },
   ],
   vulnerabilityAlerts: {
     labels: [

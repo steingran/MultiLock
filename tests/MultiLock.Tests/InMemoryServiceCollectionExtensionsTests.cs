@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 using Shouldly;
 using Xunit;
@@ -151,5 +152,116 @@ public class InMemoryServiceCollectionExtensionsTests
         semaphoreProvider.ShouldNotBeNull();
         semaphoreProvider.ShouldBeOfType<InMemorySemaphoreProvider>();
     }
-}
 
+    [Fact]
+    public void AddInMemoryLeaderElection_WithoutTimeProvider_RegistersSystemClock()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddLogging();
+
+        // Act
+        services.AddInMemoryLeaderElection();
+        services.AddInMemorySemaphore();
+
+        // Assert: both registrations share the one system clock.
+        using ServiceProvider provider = services.BuildServiceProvider();
+        provider.GetRequiredService<TimeProvider>().ShouldBeSameAs(TimeProvider.System);
+        provider.GetServices<TimeProvider>().ShouldHaveSingleItem();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddInMemoryLeaderElection_WithRegisteredTimeProvider_ServiceAndProviderUseThatClock(bool keyed)
+    {
+        // Arrange: the application registers its own clock.
+        var clock = new FakeTimeProvider();
+        TimeSpan heartbeatInterval = TimeSpan.FromSeconds(1);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<TimeProvider>(clock);
+        Action<LeaderElectionOptions> configure = options =>
+        {
+            options.ElectionGroup = "clock-group";
+            options.ParticipantId = "clock-participant";
+            options.HeartbeatInterval = heartbeatInterval;
+        };
+        if (keyed)
+            services.AddKeyedInMemoryLeaderElection("clock-election", configure);
+        else
+            services.AddInMemoryLeaderElection(configure);
+
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        var service = (LeaderElectionService)(keyed
+            ? provider.GetRequiredKeyedService<ILeaderElectionService>("clock-election")
+            : provider.GetRequiredService<ILeaderElectionService>());
+        ILeaderElectionProvider leaderElectionProvider = keyed
+            ? provider.GetRequiredKeyedService<ILeaderElectionProvider>("clock-election")
+            : provider.GetRequiredService<ILeaderElectionProvider>();
+        DateTimeOffset start = clock.GetUtcNow();
+
+        // Act
+        await service.StartAsync();
+
+        // Assert: the service and the provider both took the time from the registered clock.
+        service.IsLeader.ShouldBeTrue();
+        service.CurrentStatus.CurrentLeader.ShouldNotBeNull().LeadershipAcquiredAt.ShouldBe(start);
+        (await leaderElectionProvider.GetCurrentLeaderAsync("clock-group")).ShouldNotBeNull().LastHeartbeat.ShouldBe(start);
+
+        // The heartbeat comes when the registered clock reaches the interval, and the provider records that time.
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, heartbeatInterval);
+        (await leaderElectionProvider.GetCurrentLeaderAsync("clock-group")).ShouldNotBeNull()
+            .LastHeartbeat.ShouldBe(start + heartbeatInterval);
+
+        await service.StopAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddInMemorySemaphore_WithRegisteredTimeProvider_ServiceAndProviderUseThatClock(bool keyed)
+    {
+        // Arrange: the application registers its own clock.
+        var clock = new FakeTimeProvider();
+        TimeSpan heartbeatInterval = TimeSpan.FromSeconds(1);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<TimeProvider>(clock);
+        Action<SemaphoreOptions> configure = options =>
+        {
+            options.SemaphoreName = "clock-semaphore";
+            options.MaxCount = 1;
+            options.HeartbeatInterval = heartbeatInterval;
+        };
+        if (keyed)
+            services.AddKeyedInMemorySemaphore("clock-semaphore", configure);
+        else
+            services.AddInMemorySemaphore(configure);
+
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        var service = (SemaphoreService)(keyed
+            ? provider.GetRequiredKeyedService<ISemaphoreService>("clock-semaphore")
+            : provider.GetRequiredService<ISemaphoreService>());
+        ISemaphoreProvider semaphoreProvider = keyed
+            ? provider.GetRequiredKeyedService<ISemaphoreProvider>("clock-semaphore")
+            : provider.GetRequiredService<ISemaphoreProvider>();
+        DateTimeOffset start = clock.GetUtcNow();
+
+        // Act
+        await service.StartAsync();
+
+        // Assert: the provider took the time of the slot from the registered clock.
+        service.IsHolding.ShouldBeTrue();
+        SemaphoreHolder holder = (await semaphoreProvider.GetHoldersAsync("clock-semaphore")).ShouldHaveSingleItem();
+        holder.AcquiredAt.ShouldBe(start);
+        holder.LastHeartbeat.ShouldBe(start);
+
+        // The heartbeat comes when the registered clock reaches the interval, and the provider records that time.
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, heartbeatInterval);
+        (await semaphoreProvider.GetHoldersAsync("clock-semaphore")).ShouldHaveSingleItem()
+            .LastHeartbeat.ShouldBe(start + heartbeatInterval);
+
+        await service.StopAsync();
+    }
+}

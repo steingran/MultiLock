@@ -41,7 +41,7 @@ This project adheres to the Contributor Covenant Code of Conduct. By participati
 
 ### Prerequisites
 
-- **.NET 8.0 SDK** or later
+- **.NET 10.0 and .NET 11.0 SDKs** (the tests run on both)
 - **Docker Desktop** (for integration tests)
 - **Git**
 - **Visual Studio 2022**, **JetBrains Rider**, or **VS Code** (recommended)
@@ -78,6 +78,17 @@ dotnet test MultiLock.IntegrationTests/
 docker-compose down
 ```
 
+### Running Conformance Tests
+
+The conformance tests check that every provider obeys the same rules. They need Docker, but not
+`docker-compose`: they start their own containers with Testcontainers.
+
+```bash
+dotnet test tests/MultiLock.ConformanceTests/
+```
+
+See [tests/MultiLock.ConformanceTests/README.md](tests/MultiLock.ConformanceTests/README.md) for the rules and how to run one provider or one rule.
+
 ### Project Structure
 
 ```
@@ -95,7 +106,8 @@ MultiLock/
 │       └── MultiLock.ZooKeeper/
 ├── tests/
 │   ├── MultiLock.Tests/              # Unit tests
-│   └── MultiLock.IntegrationTests/   # Integration tests
+│   ├── MultiLock.IntegrationTests/   # Integration tests
+│   └── MultiLock.ConformanceTests/   # Shared rules that every provider must pass
 ├── samples/
 │   ├── MultiLock.Sample/             # Basic sample
 │   └── LeaderElection.MultiProvider/ # Multi-provider demo
@@ -140,7 +152,7 @@ MultiLock/
 
 This project follows modern C# best practices and conventions:
 
-- **Use the latest C# syntax** available in .NET 8.0
+- **Use the latest C# syntax** available in the installed .NET SDK
 - **Enable nullable reference types** (`<Nullable>enable</Nullable>`)
 - **One class/interface/record per file**
 - **No `#region` directives** - use comments instead
@@ -211,6 +223,12 @@ public async Task TryAcquireLeadershipAsync_WhenNotCurrentlyLeader_ShouldAcquire
 - **Clean up resources** after tests
 - **Use unique identifiers** to avoid test interference
 - **Mark with `[Trait("Category", "Integration")]`**
+
+### Conformance Tests
+
+- **Every provider must pass the conformance suite** in `tests/MultiLock.ConformanceTests`
+- **A change to the behavior of one provider** should keep the suite green for all providers
+- **A rule that a provider breaks** goes in its `KnownDeviations` with the reason, and comes out when the provider is fixed
 
 ### Test Coverage
 
@@ -318,7 +336,7 @@ If you're adding a new provider:
 2. **Implement `ILeaderElectionProvider`** interface
 3. **Add extension methods** for service registration
 4. **Include the core framework** as a dependency
-5. **Write comprehensive tests**
+5. **Write comprehensive tests**, and add the provider to the conformance suite (`tests/MultiLock.ConformanceTests`); it must pass every rule
 6. **Add documentation** and examples
 7. **Update the main README** to list the new provider
 

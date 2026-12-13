@@ -23,6 +23,18 @@ public sealed record SemaphoreStatus(
     public bool HasInformation { get; init; } = true;
 
     /// <summary>
+    /// Gets the fencing token of the slot that this participant holds, or <see langword="null"/>
+    /// when the participant holds no slot or the provider cannot supply a token.
+    /// </summary>
+    /// <remarks>
+    /// The token is strictly larger than the token of each earlier acquisition of the same
+    /// semaphore, and it does not change while heartbeats renew the slot. Send it with each write
+    /// to the protected resource, so that the resource can refuse a write from a holder that lost
+    /// the slot. See <see cref="IFencingTokenSemaphoreProvider"/>.
+    /// </remarks>
+    public long? FencingToken { get; init; }
+
+    /// <summary>
     /// Gets the number of available slots in the semaphore. Returns 0 while the status is
     /// <see cref="Unknown"/> so callers don't act on unobserved capacity.
     /// </summary>
@@ -40,7 +52,26 @@ public sealed record SemaphoreStatus(
     /// <param name="maxCount">The maximum number of holders.</param>
     /// <returns>A new <see cref="SemaphoreStatus"/> instance.</returns>
     public static SemaphoreStatus Holding(int currentCount, int maxCount) =>
-        new(true, currentCount, maxCount, DateTimeOffset.UtcNow, null);
+        Holding(currentCount, maxCount, fencingToken: null, TimeProvider.System.GetUtcNow());
+
+    /// <summary>
+    /// Creates a status indicating the participant is holding a slot that has a fencing token.
+    /// </summary>
+    /// <param name="currentCount">The current number of holders.</param>
+    /// <param name="maxCount">The maximum number of holders.</param>
+    /// <param name="fencingToken">
+    /// The fencing token of the held slot, or <see langword="null"/> if no token is available.
+    /// </param>
+    /// <returns>A new <see cref="SemaphoreStatus"/> instance.</returns>
+    public static SemaphoreStatus Holding(int currentCount, int maxCount, long? fencingToken) =>
+        Holding(currentCount, maxCount, fencingToken, TimeProvider.System.GetUtcNow());
+
+    /// <summary>
+    /// Creates a status indicating the participant is holding a slot, with the time of the attempt taken
+    /// from the clock of the service.
+    /// </summary>
+    internal static SemaphoreStatus Holding(int currentCount, int maxCount, long? fencingToken, DateTimeOffset now) =>
+        new(true, currentCount, maxCount, now, null) { FencingToken = fencingToken };
 
     /// <summary>
     /// Creates a status indicating the participant is waiting for a slot.
@@ -50,7 +81,14 @@ public sealed record SemaphoreStatus(
     /// <param name="nextAttempt">The scheduled time for the next acquisition attempt.</param>
     /// <returns>A new <see cref="SemaphoreStatus"/> instance.</returns>
     public static SemaphoreStatus Waiting(int currentCount, int maxCount, DateTimeOffset? nextAttempt) =>
-        new(false, currentCount, maxCount, DateTimeOffset.UtcNow, nextAttempt);
+        Waiting(currentCount, maxCount, nextAttempt, TimeProvider.System.GetUtcNow());
+
+    /// <summary>
+    /// Creates a status indicating the participant is waiting for a slot, with the time of the attempt taken
+    /// from the clock of the service.
+    /// </summary>
+    internal static SemaphoreStatus Waiting(int currentCount, int maxCount, DateTimeOffset? nextAttempt, DateTimeOffset now) =>
+        new(false, currentCount, maxCount, now, nextAttempt);
 
     /// <summary>
     /// Creates a status indicating no semaphore information is available.

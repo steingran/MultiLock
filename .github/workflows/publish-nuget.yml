@@ -38,8 +38,8 @@ jobs:
       uses: actions/setup-dotnet@v6
       with:
         dotnet-version: |
-          8.0.x
           10.0.x
+          11.0.x
 
     - name: Install dotnet-validate tool
       run: dotnet tool install -g dotnet-validate --prerelease
@@ -145,6 +145,43 @@ jobs:
           fi
           rm -rf temp_extract
         done
+
+    - name: Check target frameworks and dependency versions
+      run: |
+        echo "🔍 Checking that each package has a net10.0 and a net11.0 build with matching dependencies..."
+        failed=0
+        for pkg in ./artifacts/*.nupkg; do
+          pkg_name=$(basename "$pkg")
+          rm -rf temp_tfm && mkdir temp_tfm && unzip -q -o "$pkg" -d temp_tfm
+          nuspec_file=$(find temp_tfm -maxdepth 1 -name "*.nuspec" | head -n 1)
+          for tfm in net10.0 net11.0; do
+            major=${tfm#net}; major=${major%%.*}
+            if ! ls temp_tfm/lib/$tfm/*.dll > /dev/null 2>&1; then
+              echo "❌ $pkg_name: no lib/$tfm/*.dll"
+              failed=1
+            fi
+            # Dependency group for this framework (the nuspec uses one line per element).
+            # The group can be empty (<group ... />): on net11.0 the SDK prunes the Microsoft.Extensions.*
+            # packages that are part of the shared framework.
+            group=$(awk -v open="<group targetFramework=\"$tfm\"" '
+              index($0, open) { p = 1; print; if ($0 ~ /\/>[[:space:]]*$/) exit; next }
+              p { print; if ($0 ~ /<\/group>/) exit }' "$nuspec_file")
+            if [ -z "$group" ]; then
+              echo "❌ $pkg_name: no dependency group for $tfm"
+              failed=1
+              continue
+            fi
+            wrong=$(echo "$group" | grep -o 'id="Microsoft\.Extensions\.[^"]*" version="[^"]*"' | grep -v "version=\"\[\?$major\." || true)
+            if [ -n "$wrong" ]; then
+              echo "❌ $pkg_name: $tfm depends on Microsoft.Extensions.* outside $major.x:"
+              echo "$wrong"
+              failed=1
+            fi
+          done
+          rm -rf temp_tfm
+          if [ $failed -eq 0 ]; then echo "✅ $pkg_name"; fi
+        done
+        exit $failed
 
     - name: Upload packages as artifacts
       uses: actions/upload-artifact@v7

@@ -65,9 +65,22 @@ public sealed class SemaphoreOptions
     public Dictionary<string, string> Metadata { get; set; } = new();
 
     /// <summary>
-    /// Gets or sets a value indicating whether to automatically start acquisition attempts.
+    /// Gets or sets a value indicating whether the service acquires a slot by itself.
     /// Default is true.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// When true, the service acquires a slot when it starts and holds it while it runs. It also
+    /// acquires a slot again after the slot is released or lost. Use this to let a limited number
+    /// of instances do a type of work.
+    /// </para>
+    /// <para>
+    /// When false, the service acquires a slot only when the caller asks for one with
+    /// <c>TryAcquireAsync</c>, <c>AcquireScopeAsync</c> or <c>WaitForSlotAsync</c>. After the slot is
+    /// released or lost, the service does not acquire it again by itself. Use this for
+    /// "acquire, do the work, release", for example a distributed lock.
+    /// </para>
+    /// </remarks>
     public bool AutoStart { get; set; } = true;
 
     /// <summary>

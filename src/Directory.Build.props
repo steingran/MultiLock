@@ -14,7 +14,7 @@
 
   <!-- Common Build Properties -->
   <PropertyGroup>
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -38,7 +38,7 @@
     <RepositoryType>git</RepositoryType>
     <PackageIcon>logo.png</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageTags>leader-election;distributed-systems;high-availability;failover</PackageTags>
+    <PackageTags>leader-election;distributed-systems;high-availability;failover;distributed-lock;lock;mutex;distributed-semaphore</PackageTags>
   </PropertyGroup>
 
   <!-- Documentation Generation -->

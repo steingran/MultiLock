@@ -7,5 +7,6 @@ internal sealed record SemaphoreSlotRecord(
     string HolderId,
     DateTimeOffset AcquiredAt,
     DateTimeOffset LastHeartbeat,
-    IReadOnlyDictionary<string, string> Metadata);
+    IReadOnlyDictionary<string, string> Metadata,
+    long FencingToken);
 

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 using Shouldly;
 using Xunit;
@@ -204,15 +205,20 @@ public class InMemoryProviderTests : IDisposable
         const string participant2 = "participant-2";
         var metadata = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>());
         var shortTimeout = TimeSpan.FromMilliseconds(100);
+        var clock = new FakeTimeProvider();
+        using var clockProvider = new InMemoryLeaderElectionProvider(
+            loggerFactory.CreateLogger<InMemoryLeaderElectionProvider>(), clock);
 
-        // First participant acquires leadership
-        await provider.TryAcquireLeadershipAsync(electionGroup, participant1, metadata, TimeSpan.FromMinutes(5));
+        // First participant acquires leadership, and then sends no heartbeat.
+        await clockProvider.TryAcquireLeadershipAsync(electionGroup, participant1, metadata, TimeSpan.FromMinutes(5));
 
-        // Wait for the lock to "expire" (simulate by using a very short timeout)
-        await Task.Delay(200);
+        // The second participant counts the leader as expired once its own timeout has passed.
+        clock.Advance(shortTimeout - TimeSpan.FromTicks(1));
+        (await clockProvider.TryAcquireLeadershipAsync(electionGroup, participant2, metadata, shortTimeout)).ShouldBeFalse();
+        clock.Advance(TimeSpan.FromTicks(2));
 
         // Act
-        bool result = await provider.TryAcquireLeadershipAsync(electionGroup, participant2, metadata, shortTimeout);
+        bool result = await clockProvider.TryAcquireLeadershipAsync(electionGroup, participant2, metadata, shortTimeout);
 
         // Assert
         result.ShouldBeTrue();

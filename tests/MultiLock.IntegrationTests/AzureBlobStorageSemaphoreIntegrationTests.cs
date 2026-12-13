@@ -9,7 +9,9 @@ namespace MultiLock.IntegrationTests;
 [Collection("AzureBlobStorage")]
 public class AzureBlobStorageSemaphoreIntegrationTests : IAsyncLifetime
 {
-    private const string ConnectionString = "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;";
+    private static readonly string ConnectionString =
+        Environment.GetEnvironmentVariable("MULTILOCK_AZURITE_CONNECTION")
+        ?? "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;";
     private readonly ILoggerFactory loggerFactory;
     private readonly ILogger<AzureBlobStorageSemaphoreProvider> logger;
     private readonly string containerName;
@@ -153,6 +155,122 @@ public class AzureBlobStorageSemaphoreIntegrationTests : IAsyncLifetime
         // Assert
         isHoldingBefore.ShouldBeFalse();
         isHoldingAfter.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
+    {
+        // Two provider instances stand for two processes that use the same container.
+        var options = CreateOptions();
+        using var provider1 = new AzureBlobStorageSemaphoreProvider(Options.Create(options), logger);
+        using var provider2 = new AzureBlobStorageSemaphoreProvider(Options.Create(options), logger);
+
+        await FencingTokenScenario.ShouldIssueIncreasingTokensAsync(provider1, provider2, "fencing-semaphore");
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_ConcurrentAcquirers_ShouldGetDistinctTokens()
+    {
+        // Arrange: several processes acquire at the same time, so that their conditional writes
+        // of the counter blob and of the holders blob conflict.
+        const int holders = 8;
+        const string semaphore = "fencing-concurrent";
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        var providers = Enumerable.Range(0, holders)
+            .Select(_ => new AzureBlobStorageSemaphoreProvider(Options.Create(options), logger))
+            .ToList();
+
+        try
+        {
+            // Act
+            SemaphoreAcquireResult[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
+                provider.TryAcquireWithFencingTokenAsync(semaphore, $"holder-{i}", holders, metadata, TimeSpan.FromMinutes(5)))));
+
+            // Assert: a caller can use all its attempts on conflicts and not acquire, which is
+            // permitted. Each caller that acquired has its own token, and a caller that comes
+            // later gets a larger token than all of them.
+            List<long> tokens = results.Where(r => r.Acquired).Select(r => r.FencingToken.ShouldNotBeNull()).ToList();
+            tokens.ShouldNotBeEmpty();
+            tokens.Distinct().Count().ShouldBe(tokens.Count);
+            results.Where(r => !r.Acquired).ShouldAllBe(r => r.FencingToken == null);
+
+            IReadOnlyList<SemaphoreHolder> stored = await providers[0].GetHoldersAsync(semaphore);
+            stored.Select(h => h.FencingToken).Order().ShouldBe(tokens.Order().Cast<long?>());
+
+            await providers[0].ReleaseAsync(semaphore, stored[0].HolderId);
+            SemaphoreAcquireResult later = await providers[0].TryAcquireWithFencingTokenAsync(
+                semaphore, "late-holder", holders, metadata, TimeSpan.FromMinutes(5));
+            later.FencingToken.ShouldNotBeNull().ShouldBeGreaterThan(tokens.Max());
+        }
+        finally
+        {
+            foreach (AzureBlobStorageSemaphoreProvider provider in providers)
+                provider.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_HolderFromEarlierVersion_ShouldHaveNoTokenUntilAcquiredAgain()
+    {
+        // Arrange: a holders blob in the format of version 2.1.0, which stored no fencing token
+        // and had no counter blob.
+        const string semaphore = "fencing-old-format";
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        using var provider = new AzureBlobStorageSemaphoreProvider(Options.Create(options), logger);
+
+        var containerClient = new Azure.Storage.Blobs.BlobContainerClient(ConnectionString, containerName);
+        await containerClient.CreateIfNotExistsAsync();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string oldJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Holders = new[]
+            {
+                new { HolderId = "old-holder", AcquiredAt = now, LastHeartbeat = now, Metadata = new Dictionary<string, string>() }
+            }
+        });
+        await containerClient.GetBlobClient($"{semaphore}.json").UploadAsync(BinaryData.FromString(oldJson), overwrite: true);
+
+        // Act
+        SemaphoreAcquireResult renewal = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        SemaphoreAcquireResult newHolder = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "new-holder", 2, metadata, TimeSpan.FromMinutes(5));
+        IReadOnlyList<SemaphoreHolder> holders = await provider.GetHoldersAsync(semaphore);
+        await provider.ReleaseAsync(semaphore, "old-holder");
+        SemaphoreAcquireResult oldHolderAgain = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "old-holder", 2, metadata, TimeSpan.FromMinutes(5));
+
+        // Assert: the old holder is renewed without an invented token. New acquisitions get tokens.
+        renewal.ShouldBe(SemaphoreAcquireResult.Success(null));
+        long newToken = newHolder.FencingToken.ShouldNotBeNull();
+        holders.Single(h => h.HolderId == "old-holder").FencingToken.ShouldBeNull();
+        holders.Single(h => h.HolderId == "new-holder").FencingToken.ShouldBe(newToken);
+        oldHolderAgain.FencingToken.ShouldNotBeNull().ShouldBeGreaterThan(newToken);
+    }
+
+    [Fact]
+    public async Task TryAcquireWithFencingTokenAsync_WhenCounterBlobIsNotANumber_ShouldAcquireWithoutToken()
+    {
+        // Arrange
+        const string semaphore = "fencing-corrupt-counter";
+        var options = CreateOptions();
+        var metadata = new Dictionary<string, string>();
+        using var provider = new AzureBlobStorageSemaphoreProvider(Options.Create(options), logger);
+
+        var containerClient = new Azure.Storage.Blobs.BlobContainerClient(ConnectionString, containerName);
+        await containerClient.CreateIfNotExistsAsync();
+        Azure.Storage.Blobs.BlobClient counterBlob = containerClient.GetBlobClient($"{semaphore}.fencing-token");
+        await counterBlob.UploadAsync(BinaryData.FromString("not a number"), overwrite: true);
+
+        // Act
+        SemaphoreAcquireResult result = await provider.TryAcquireWithFencingTokenAsync(
+            semaphore, "holder-1", 1, metadata, TimeSpan.FromMinutes(5));
+
+        // Assert: the semaphore continues to work, no token is invented, the blob is not replaced.
+        result.ShouldBe(SemaphoreAcquireResult.Success(null));
+        (await counterBlob.DownloadContentAsync()).Value.Content.ToString().ShouldBe("not a number");
     }
 
     private AzureBlobStorageSemaphoreOptions CreateOptions() => new()

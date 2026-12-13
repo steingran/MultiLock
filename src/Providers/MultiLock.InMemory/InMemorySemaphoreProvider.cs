@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Logging;
+﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MultiLock.InMemory;
 
@@ -7,11 +8,29 @@ namespace MultiLock.InMemory;
 /// This provider is intended for testing and development scenarios only.
 /// It does not provide true distributed coordination across multiple processes or machines.
 /// </summary>
-public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
+/// <remarks>
+/// <para>
+/// Fencing tokens come from one counter for all semaphore names that this provider instance keeps
+/// in memory. Each new acquisition of any name gets a larger token, so the tokens of each name
+/// increase, but they are not consecutive. The tokens are correct for all services that share the
+/// provider instance. The counter starts again when the process restarts, so do not store these
+/// tokens in a durable resource.
+/// </para>
+/// <para>
+/// A semaphore name that has no holders after a release or an expiry cleanup leaves no entry.
+/// A name whose holders all expired without a release keeps its entry until a later acquisition
+/// of that name removes the expired holders, or until the provider is disposed.
+/// </para>
+/// </remarks>
+public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
 {
     private readonly ILogger<InMemorySemaphoreProvider> logger;
+    private readonly TimeProvider timeProvider;
     // All access is serialized through @lock, so plain Dictionary is sufficient.
     private readonly Dictionary<string, Dictionary<string, SemaphoreSlotRecord>> semaphores = new();
+    // The last fencing token of all semaphore names. One counter for all names keeps no state for a
+    // name without holders, and a later acquisition of a name still gets a larger token.
+    private long lastFencingToken;
     private readonly object @lock = new();
     private volatile bool isDisposed;
 
@@ -19,13 +38,45 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
     /// Initializes a new instance of the <see cref="InMemorySemaphoreProvider"/> class.
     /// </summary>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public InMemorySemaphoreProvider(ILogger<InMemorySemaphoreProvider> logger)
+        : this(logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="InMemorySemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public InMemorySemaphoreProvider(
+        ILogger<InMemorySemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
     /// <inheritdoc />
-    public Task<bool> TryAcquireAsync(
+    public async Task<bool> TryAcquireAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
         string semaphoreName,
         string holderId,
         int maxCount,
@@ -47,7 +98,7 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
             // would proceed to repopulate state on an already-disposed provider.
             ThrowIfDisposed();
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
             DateTimeOffset expiryTime = now.Subtract(slotTimeout);
 
             if (!semaphores.TryGetValue(semaphoreName, out Dictionary<string, SemaphoreSlotRecord>? holders))
@@ -63,32 +114,37 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
             if (holders.TryGetValue(holderId, out SemaphoreSlotRecord? existingSlot))
             {
                 // Renew the existing slot
-                var renewedSlot = new SemaphoreSlotRecord(holderId, existingSlot.AcquiredAt, now, new Dictionary<string, string>(metadata));
+                var renewedSlot = new SemaphoreSlotRecord(
+                    holderId, existingSlot.AcquiredAt, now, new Dictionary<string, string>(metadata), existingSlot.FencingToken);
                 holders[holderId] = renewedSlot;
 
                 logger.LogDebug("Renewed existing slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
 
-                return Task.FromResult(true);
+                // A renewal keeps the token of the slot.
+                return Task.FromResult(SemaphoreAcquireResult.Success(existingSlot.FencingToken));
             }
 
-            // Check if there's room for a new slot
+            // Check if there's room for a new slot. A refused acquisition leaves the holders
+            // dictionary with at least one holder (maxCount is at least 1), so no empty entry stays.
             if (holders.Count >= maxCount)
             {
                 logger.LogDebug("Semaphore {SemaphoreName} is full ({CurrentCount}/{MaxCount}). Cannot acquire slot for holder {HolderId}",
                     semaphoreName, holders.Count, maxCount, holderId);
 
-                return Task.FromResult(false);
+                return Task.FromResult(SemaphoreAcquireResult.NotAcquired);
             }
 
-            // Acquire a new slot
-            var newSlot = new SemaphoreSlotRecord(holderId, now, now, new Dictionary<string, string>(metadata));
+            // Acquire a new slot. Each new slot gets the next token of the provider instance.
+            long fencingToken = ++lastFencingToken;
+
+            var newSlot = new SemaphoreSlotRecord(holderId, now, now, new Dictionary<string, string>(metadata), fencingToken);
             holders[holderId] = newSlot;
 
             logger.LogInformation("Successfully acquired slot for holder {HolderId} in semaphore {SemaphoreName} ({CurrentCount}/{MaxCount})",
                 holderId, semaphoreName, holders.Count, maxCount);
 
-            return Task.FromResult(true);
+            return Task.FromResult(SemaphoreAcquireResult.Success(fencingToken));
         }
     }
 
@@ -114,6 +170,10 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
                 logger.LogInformation("Released slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
             }
+
+            // A name without holders leaves no entry.
+            if (holders.Count == 0)
+                semaphores.Remove(semaphoreName);
         }
 
         return Task.CompletedTask;
@@ -152,8 +212,9 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
             var updatedSlot = new SemaphoreSlotRecord(
                 holderId,
                 existingSlot.AcquiredAt,
-                DateTimeOffset.UtcNow,
-                new Dictionary<string, string>(metadata));
+                timeProvider.GetUtcNow(),
+                new Dictionary<string, string>(metadata),
+                existingSlot.FencingToken);
 
             holders[holderId] = updatedSlot;
 
@@ -181,7 +242,7 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
             if (!semaphores.TryGetValue(semaphoreName, out Dictionary<string, SemaphoreSlotRecord>? holders))
                 return Task.FromResult(0);
 
-            DateTimeOffset expiryTime = DateTimeOffset.UtcNow.Subtract(slotTimeout);
+            DateTimeOffset expiryTime = timeProvider.GetUtcNow().Subtract(slotTimeout);
             int count = holders.Values.Count(slot => slot.LastHeartbeat >= expiryTime);
             return Task.FromResult(count);
         }
@@ -203,7 +264,10 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
                 return Task.FromResult<IReadOnlyList<SemaphoreHolder>>(Array.Empty<SemaphoreHolder>());
 
             List<SemaphoreHolder> result = holders.Values
-                .Select(slot => new SemaphoreHolder(slot.HolderId, slot.AcquiredAt, slot.LastHeartbeat, slot.Metadata))
+                .Select(slot => new SemaphoreHolder(slot.HolderId, slot.AcquiredAt, slot.LastHeartbeat, slot.Metadata)
+                {
+                    FencingToken = slot.FencingToken
+                })
                 .ToList();
 
             return Task.FromResult<IReadOnlyList<SemaphoreHolder>>(result);
@@ -247,6 +311,18 @@ public sealed class InMemorySemaphoreProvider : ISemaphoreProvider
             if (isDisposed) return;
             isDisposed = true;
             semaphores.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Gets the number of semaphore names that have an entry. For tests only.
+    /// </summary>
+    internal int SemaphoreNameCount
+    {
+        get
+        {
+            lock (@lock)
+                return semaphores.Count;
         }
     }
 

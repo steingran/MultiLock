@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -10,11 +11,24 @@ namespace MultiLock.Redis;
 /// Redis implementation of the semaphore provider.
 /// Uses Redis sorted sets (ZSET) for semaphore implementation with Lua scripts for atomic operations.
 /// </summary>
-public sealed class RedisSemaphoreProvider : ISemaphoreProvider
+/// <remarks>
+/// <para>
+/// The acquire script increments one persistent counter per key prefix and Redis Cluster slot.
+/// The first new acquisition for a name migrates its old counter. Stop all old writers before
+/// upgrading because they cannot read the shared counter.
+/// </para>
+/// <para>
+/// The counter is only as durable as the Redis deployment. If Redis loses the key (no persistence,
+/// a restore of an old snapshot, a failover to a replica that did not receive the last
+/// increment, or a <c>FLUSHDB</c>), tokens start again from a smaller value. Do not delete the key.
+/// </para>
+/// </remarks>
+public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAsyncDisposable
 {
     private readonly RedisSemaphoreOptions options;
     private readonly ILogger<RedisSemaphoreProvider> logger;
-    private readonly Lazy<ConnectionMultiplexer> connectionMultiplexer;
+    private readonly TimeProvider timeProvider;
+    private readonly RedisConnection connection;
     private volatile bool isDisposed;
 
     /// <summary>
@@ -22,21 +36,56 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
     /// </summary>
     /// <param name="options">The Redis options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public RedisSemaphoreProvider(
         IOptions<RedisSemaphoreOptions> options,
         ILogger<RedisSemaphoreProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RedisSemaphoreProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public RedisSemaphoreProvider(
+        IOptions<RedisSemaphoreOptions> options,
+        ILogger<RedisSemaphoreProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
-        connectionMultiplexer = new Lazy<ConnectionMultiplexer>(() =>
-            ConnectionMultiplexer.Connect(this.options.ConnectionString));
+        connection = new RedisConnection(
+            this.options.ConnectionString,
+            ex => this.logger.LogWarning(ex, "Error closing the Redis connection"));
     }
 
     /// <inheritdoc />
     public async Task<bool> TryAcquireAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        SemaphoreAcquireResult result = await TryAcquireWithFencingTokenAsync(
+            semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        return result.Acquired;
+    }
+
+    /// <inheritdoc />
+    public async Task<SemaphoreAcquireResult> TryAcquireWithFencingTokenAsync(
         string semaphoreName,
         string holderId,
         int maxCount,
@@ -53,23 +102,31 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
-            double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string fencingKey = RedisFencingKeys.Counter(options.KeyPrefix, semaphoreName);
+            string legacyKey = $"{{{options.KeyPrefix}:{semaphoreName}}}:fencing";
+            double now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
             double expiryTime = now - slotTimeout.TotalMilliseconds;
 
             // Lua script for atomic acquire operation:
             // 1. Remove expired holders
             // 2. Check if holder already exists (renew)
             // 3. Check if there's room for new holder
-            // 4. Add holder if room available
+            // 4. Add holder if room available, with the next fencing token
+            //
+            // The script returns {0} when the semaphore is full, and {1, token} when the holder
+            // holds a slot. The token is a decimal string, or an empty string when the slot has no
+            // token (an earlier version of this library acquired it). The token is stored and
+            // returned as a string, because cjson writes large numbers in exponent notation.
             const string script = @"
                 -- Collect and remove expired holders, then also purge their hash data
                 local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
                 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-                if #expired > 0 then
-                    redis.call('HDEL', KEYS[2], unpack(expired))
+                -- Bound the number of arguments to unpack for large semaphores.
+                for i = 1, #expired, 1000 do
+                    redis.call('HDEL', KEYS[2], unpack(expired, i, math.min(i + 999, #expired)))
                 end
 
                 -- Check if holder already exists
@@ -77,51 +134,81 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
                 if existingScore then
                     -- Renew heartbeat score; preserve original AcquiredAt from stored data
                     redis.call('ZADD', KEYS[1], ARGV[3], ARGV[2])
+                    local existingToken = ''
                     local existingJson = redis.call('HGET', KEYS[2], ARGV[2])
                     if existingJson then
                         local existing = cjson.decode(existingJson)
                         local newData  = cjson.decode(ARGV[4])
                         newData['AcquiredAt'] = existing['AcquiredAt']
+                        -- A renewal keeps the fencing token of the slot
+                        if type(existing['FencingToken']) == 'string' then
+                            existingToken = existing['FencingToken']
+                            newData['FencingToken'] = existingToken
+                        end
                         redis.call('HSET', KEYS[2], ARGV[2], cjson.encode(newData))
                     else
                         redis.call('HSET', KEYS[2], ARGV[2], ARGV[4])
                     end
-                    return 1
+                    return {1, existingToken}
                 end
 
                 -- Check current count
                 local currentCount = redis.call('ZCARD', KEYS[1])
                 if currentCount >= tonumber(ARGV[5]) then
-                    return 0
+                    return {0}
                 end
 
-                -- Add new holder
+                -- Compare non-negative decimal strings exactly, even above 2^53.
+                local function greater(a, b)
+                    return #a > #b or (#a == #b and a > b)
+                end
+                local legacy = redis.call('GET', KEYS[4])
+                if legacy then
+                    -- The old script could round the returned token up to a Lua double.
+                    local issued = string.format('%.0f', tonumber(legacy))
+                    if greater(issued, legacy) then legacy = issued end
+                    local current = redis.call('GET', KEYS[3])
+                    if not current or greater(legacy, current) then
+                        redis.call('SET', KEYS[3], legacy)
+                    end
+                end
+
+                -- GET returns the exact decimal string. INCR returns a Lua number.
+                redis.call('INCR', KEYS[3])
+                local token = redis.call('GET', KEYS[3])
+                if legacy then redis.call('DEL', KEYS[4]) end
+                local holderData = cjson.decode(ARGV[4])
+                holderData['FencingToken'] = token
                 redis.call('ZADD', KEYS[1], ARGV[3], ARGV[2])
-                redis.call('HSET', KEYS[2], ARGV[2], ARGV[4])
-                return 1";
+                redis.call('HSET', KEYS[2], ARGV[2], cjson.encode(holderData))
+                return {1, token}";
 
             var holderData = new HolderData
             {
                 HolderId = holderId,
-                AcquiredAt = DateTimeOffset.UtcNow,
+                AcquiredAt = timeProvider.GetUtcNow(),
                 Metadata = new Dictionary<string, string>(metadata)
             };
             string holderDataJson = JsonSerializer.Serialize(holderData);
 
             RedisResult result = await database.ScriptEvaluateAsync(script,
-                [holdersKey, dataKey],
+                [holdersKey, dataKey, fencingKey, legacyKey],
                 [expiryTime, holderId, now, holderDataJson, maxCount]);
 
-            bool acquired = (int)result == 1;
+            var parts = (RedisResult[])result!;
+            bool acquired = (int)parts[0] == 1;
 
-            if (acquired)
-                logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
-                    holderId, semaphoreName);
-            else
+            if (!acquired)
+            {
                 logger.LogDebug("Failed to acquire slot for holder {HolderId} in semaphore {SemaphoreName} - full",
                     holderId, semaphoreName);
+                return SemaphoreAcquireResult.NotAcquired;
+            }
 
-            return acquired;
+            logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
+                holderId, semaphoreName);
+
+            return SemaphoreAcquireResult.Success(parts.Length > 1 ? ParseFencingToken((string?)parts[1]) : null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -143,7 +230,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
 
@@ -180,10 +267,10 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
-            double now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            double now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
 
             // Lua script to update heartbeat only if holder exists
             const string script = @"
@@ -236,11 +323,11 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
 
             // Only count members whose score (last heartbeat as Unix milliseconds) is within the slot timeout.
-            double minScore = DateTimeOffset.UtcNow.Subtract(slotTimeout).ToUnixTimeMilliseconds();
+            double minScore = timeProvider.GetUtcNow().Subtract(slotTimeout).ToUnixTimeMilliseconds();
             long count = await database.SortedSetLengthAsync(holdersKey, minScore, double.PositiveInfinity);
             return (int)count;
         }
@@ -261,7 +348,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
             string dataKey = GetDataKey(semaphoreName);
 
@@ -282,6 +369,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
                 DateTimeOffset lastHeartbeat = DateTimeOffset.FromUnixTimeMilliseconds((long)entries[i].Score);
                 DateTimeOffset acquiredAt = lastHeartbeat;
                 IReadOnlyDictionary<string, string> metadata = new Dictionary<string, string>();
+                long? fencingToken = null;
 
                 if (dataValues[i].HasValue)
                 {
@@ -290,6 +378,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
                     {
                         acquiredAt = holderData.AcquiredAt;
                         metadata = holderData.Metadata;
+                        fencingToken = ParseFencingToken(holderData.FencingToken);
                     }
                     else
                     {
@@ -298,7 +387,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
                     }
                 }
 
-                holders.Add(new SemaphoreHolder(holderId, acquiredAt, lastHeartbeat, metadata));
+                holders.Add(new SemaphoreHolder(holderId, acquiredAt, lastHeartbeat, metadata) { FencingToken = fencingToken });
             }
 
             return holders;
@@ -322,7 +411,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string holdersKey = GetHoldersKey(semaphoreName);
 
             double? score = await database.SortedSetScoreAsync(holdersKey, holderId);
@@ -344,7 +433,7 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             await database.PingAsync();
             return true;
         }
@@ -355,14 +444,26 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Starts the close of the Redis connection and returns without waiting for it, so that the
+    /// calling thread is not held. Use <see cref="DisposeAsync"/> to wait until the connection is closed.
+    /// </summary>
     public void Dispose()
     {
         if (isDisposed) return;
         isDisposed = true;
 
-        if (connectionMultiplexer.IsValueCreated)
-            connectionMultiplexer.Value.Dispose();
+        connection.Dispose();
+    }
+
+    /// <summary>
+    /// Closes the Redis connection and waits until it is closed.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        isDisposed = true;
+
+        await connection.DisposeAsync().ConfigureAwait(false);
     }
 
     private void ThrowIfDisposed()
@@ -371,12 +472,12 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
         throw new ObjectDisposedException(nameof(RedisSemaphoreProvider));
     }
 
-    private IDatabase GetDatabase()
+    private ValueTask<IDatabase> GetDatabaseAsync()
     {
-        return connectionMultiplexer.Value.GetDatabase(options.Database);
+        return connection.GetDatabaseAsync(options.Database);
     }
 
-    // The "{prefix:name}" hash tag forces both of a semaphore's keys into the same Redis Cluster
+    // The "{prefix:name}" hash tag forces a semaphore's per-name keys into the same Redis Cluster
     // hash slot. Without it, the holders and data keys hash to different slots and every multi-key
     // Lua script (acquire/release/heartbeat) fails with CROSSSLOT on clustered deployments.
     // Harmless on standalone Redis, where the braces are just part of the key name.
@@ -390,6 +491,13 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
         return $"{{{options.KeyPrefix}:{semaphoreName}}}:data";
     }
 
+    private static long? ParseFencingToken(string? value)
+    {
+        return long.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long token)
+            ? token
+            : null;
+    }
+
     /// <summary>
     /// Internal class to represent holder data stored in Redis.
     /// </summary>
@@ -398,5 +506,9 @@ public sealed class RedisSemaphoreProvider : ISemaphoreProvider
         public string HolderId { get; set; } = string.Empty;
         public DateTimeOffset AcquiredAt { get; set; }
         public Dictionary<string, string> Metadata { get; set; } = new();
+
+        // Set by the acquire script, as a decimal string. Not written by this process.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? FencingToken { get; set; }
     }
 }

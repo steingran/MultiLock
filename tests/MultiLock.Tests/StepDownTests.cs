@@ -1,5 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.InMemory;
 using Shouldly;
 using Xunit;
@@ -9,20 +9,22 @@ namespace MultiLock.Tests;
 /// <summary>
 /// Tests for <see cref="LeaderElectionService.StepDownAsync"/> and for when
 /// <see cref="LeaderElectionService.ReleaseLeadershipAsync"/> rejoins the election (issue #162).
+/// The service and the provider run on a fake clock, so no test waits for real time to pass.
 /// </summary>
 public class StepDownTests
 {
     private static readonly TimeSpan ElectionInterval = TimeSpan.FromMilliseconds(50);
-    private static readonly TimeSpan WaitTimeout = TimeSpan.FromSeconds(5);
 
     // Long enough for many election ticks.
     private static readonly TimeSpan IdlePeriod = TimeSpan.FromMilliseconds(500);
+
+    private readonly FakeTimeProvider clock = new();
 
     [Fact]
     public async Task StepDownAsync_WhenLeader_ReleasesAndDoesNotReacquireOnLaterTicks()
     {
         // Arrange
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         await using LeaderElectionService service = CreateService(provider, autoStart: true);
         await service.StartAsync();
         service.IsLeader.ShouldBeTrue();
@@ -32,7 +34,8 @@ public class StepDownTests
         int attemptsAfterStepDown = provider.AcquireAttempts;
 
         // The lock is free, so the instance would take it on the next tick if it were still in the election.
-        await Task.Delay(IdlePeriod);
+        service.LeaseLoop.IsRunning.ShouldBeFalse("StepDownAsync should stop the election ticks");
+        clock.Advance(IdlePeriod);
 
         // Assert
         service.IsLeader.ShouldBeFalse();
@@ -44,7 +47,7 @@ public class StepDownTests
     public async Task StepDownAsync_WhenFollower_StopsTakingPartInTheElection()
     {
         // Arrange: another participant holds the lock, so this instance is a follower.
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         (await provider.TryAcquireLeadershipAsync(
             ElectionGroupName, "other", new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeTrue();
 
@@ -58,7 +61,8 @@ public class StepDownTests
 
         // The lock becomes free.
         await provider.ReleaseLeadershipAsync(ElectionGroupName, "other");
-        await Task.Delay(IdlePeriod);
+        service.LeaseLoop.IsRunning.ShouldBeFalse("StepDownAsync should stop the election ticks");
+        clock.Advance(IdlePeriod);
 
         // Assert
         service.IsLeader.ShouldBeFalse();
@@ -69,7 +73,7 @@ public class StepDownTests
     public async Task StepDownAsync_ThenTryAcquireAndRelease_DoesNotRejoinTheElection()
     {
         // Arrange
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         await using LeaderElectionService service = CreateService(provider, autoStart: true);
         await service.StartAsync();
         await service.StepDownAsync();
@@ -79,7 +83,8 @@ public class StepDownTests
         await service.ReleaseLeadershipAsync();
         int attemptsAfterRelease = provider.AcquireAttempts;
 
-        await Task.Delay(IdlePeriod);
+        service.LeaseLoop.IsRunning.ShouldBeFalse("the instance should not rejoin the election");
+        clock.Advance(IdlePeriod);
 
         // Assert
         service.IsLeader.ShouldBeFalse();
@@ -90,7 +95,7 @@ public class StepDownTests
     public async Task StepDownAsync_ThenStartAsync_RejoinsTheElection()
     {
         // Arrange
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         await using LeaderElectionService service = CreateService(provider, autoStart: true);
         await service.StartAsync();
         await service.StepDownAsync();
@@ -102,16 +107,17 @@ public class StepDownTests
         // Assert
         service.IsLeader.ShouldBeTrue();
 
-        // A later release rejoins the election again.
+        // A later release rejoins the election again: the next election tick takes leadership.
         await service.ReleaseLeadershipAsync();
-        await TestHelpers.WaitForConditionAsync(() => service.IsLeader, WaitTimeout, CancellationToken.None);
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, ElectionInterval);
+        service.IsLeader.ShouldBeTrue();
     }
 
     [Fact]
     public async Task ReleaseLeadershipAsync_WithAutoStart_RejoinsTheElection()
     {
         // Arrange
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         await using LeaderElectionService service = CreateService(provider, autoStart: true);
         await service.StartAsync();
         service.IsLeader.ShouldBeTrue();
@@ -120,15 +126,16 @@ public class StepDownTests
         await service.ReleaseLeadershipAsync();
         service.IsLeader.ShouldBeFalse();
 
-        // Assert: the lock is free, so the instance takes leadership again on a later election tick.
-        await TestHelpers.WaitForConditionAsync(() => service.IsLeader, WaitTimeout, CancellationToken.None);
+        // Assert: the lock is free, so the instance takes leadership again on the next election tick.
+        await clock.AdvanceAndWaitForTickAsync(service.LeaseLoop, ElectionInterval);
+        service.IsLeader.ShouldBeTrue();
     }
 
     [Fact]
     public async Task ReleaseLeadershipAsync_WithoutStartAsync_DoesNotRejoinTheElection()
     {
         // Arrange: drive acquisition manually, without StartAsync.
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         await using LeaderElectionService service = CreateService(provider, autoStart: false);
         (await service.TryAcquireLeadershipAsync()).ShouldBeTrue();
 
@@ -136,7 +143,8 @@ public class StepDownTests
         await service.ReleaseLeadershipAsync();
         int attemptsAfterRelease = provider.AcquireAttempts;
 
-        await Task.Delay(IdlePeriod);
+        service.LeaseLoop.IsRunning.ShouldBeFalse("the instance should not rejoin the election");
+        clock.Advance(IdlePeriod);
 
         // Assert
         service.IsLeader.ShouldBeFalse();
@@ -148,7 +156,7 @@ public class StepDownTests
     public async Task StepDownAsync_WhenNotStarted_DoesNothing()
     {
         // Arrange
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         await using LeaderElectionService service = CreateService(provider, autoStart: false);
 
         // Act
@@ -163,7 +171,7 @@ public class StepDownTests
     public async Task StepDownAsync_AfterDispose_ThrowsObjectDisposedException()
     {
         // Arrange
-        var provider = new CountingProvider();
+        var provider = new CountingProvider(clock);
         LeaderElectionService service = CreateService(provider, autoStart: false);
         await service.DisposeAsync();
 
@@ -173,7 +181,7 @@ public class StepDownTests
 
     private const string ElectionGroupName = "step-down-tests";
 
-    private static LeaderElectionService CreateService(ILeaderElectionProvider provider, bool autoStart)
+    private LeaderElectionService CreateService(ILeaderElectionProvider provider, bool autoStart)
     {
         var options = new LeaderElectionOptions
         {
@@ -183,18 +191,15 @@ public class StepDownTests
             AutoStart = autoStart
         };
 
-        return new LeaderElectionService(
-            provider,
-            Options.Create(options),
-            NullLogger<LeaderElectionService>.Instance);
+        return TestHelpers.CreateLeaderElectionService(provider, options, clock);
     }
 
     /// <summary>
     /// An in-memory provider that counts calls to <see cref="TryAcquireLeadershipAsync"/>.
     /// </summary>
-    private sealed class CountingProvider : ILeaderElectionProvider
+    private sealed class CountingProvider(TimeProvider clock) : ILeaderElectionProvider
     {
-        private readonly InMemoryLeaderElectionProvider inner = new(NullLogger<InMemoryLeaderElectionProvider>.Instance);
+        private readonly InMemoryLeaderElectionProvider inner = new(NullLogger<InMemoryLeaderElectionProvider>.Instance, clock);
         private int acquireAttempts;
 
         public int AcquireAttempts => Volatile.Read(ref acquireAttempts);

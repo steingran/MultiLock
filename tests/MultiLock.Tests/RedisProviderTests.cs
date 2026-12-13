@@ -215,4 +215,40 @@ public class RedisProviderTests
         options.Validate();   // Should not throw
         options.LeaseDuration.ShouldBe(TimeSpan.FromMilliseconds(1));
     }
+
+    [Fact]
+    public async Task DisposeAsync_OfLeaderElectionProvider_ShouldRefuseLaterOperations()
+    {
+        // Arrange
+        var provider = new RedisLeaderElectionProvider(Options.Create(options), logger);
+
+        // Act - no operation ran, so there is no connection to close
+        await provider.DisposeAsync();
+        await provider.DisposeAsync();
+        provider.Dispose();
+
+        // Assert
+        await Should.ThrowAsync<ObjectDisposedException>(() => provider.TryAcquireLeadershipAsync(
+            "group", "participant", new Dictionary<string, string>(), TimeSpan.FromSeconds(30)));
+        (await provider.HealthCheckAsync()).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_OfSemaphoreProvider_ShouldRefuseLaterOperations()
+    {
+        // Arrange
+        var provider = new RedisSemaphoreProvider(
+            Options.Create(new RedisSemaphoreOptions { ConnectionString = "localhost:6379" }),
+            new LoggerFactory().CreateLogger<RedisSemaphoreProvider>());
+
+        // Act - no operation ran, so there is no connection to close
+        await provider.DisposeAsync();
+        await provider.DisposeAsync();
+        provider.Dispose();
+
+        // Assert
+        await Should.ThrowAsync<ObjectDisposedException>(() => provider.TryAcquireAsync(
+            "semaphore", "holder", 1, new Dictionary<string, string>(), TimeSpan.FromSeconds(30)));
+        (await provider.HealthCheckAsync()).ShouldBeFalse();
+    }
 }

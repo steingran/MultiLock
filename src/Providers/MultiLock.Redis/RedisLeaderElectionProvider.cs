@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.Exceptions;
@@ -10,11 +11,12 @@ namespace MultiLock.Redis;
 /// Redis implementation of the leader election provider.
 /// Uses Redis SET with EX and NX options for atomic leader election.
 /// </summary>
-public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
+public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyncDisposable
 {
     private readonly RedisLeaderElectionOptions options;
     private readonly ILogger<RedisLeaderElectionProvider> logger;
-    private readonly Lazy<ConnectionMultiplexer> connectionMultiplexer;
+    private readonly TimeProvider timeProvider;
+    private readonly RedisConnection connection;
     private volatile bool isDisposed;
 
     /// <summary>
@@ -22,17 +24,38 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
     /// </summary>
     /// <param name="options">The Redis options.</param>
     /// <param name="logger">The logger.</param>
+    /// <remarks>The provider uses the system clock (<see cref="TimeProvider.System"/>).</remarks>
     public RedisLeaderElectionProvider(
         IOptions<RedisLeaderElectionOptions> options,
         ILogger<RedisLeaderElectionProvider> logger)
+        : this(options, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="RedisLeaderElectionProvider"/> class that uses the given clock.
+    /// </summary>
+    /// <param name="options">The provider options.</param>
+    /// <param name="logger">The logger.</param>
+    /// <param name="timeProvider">
+    /// The clock for lease timestamps and expiry. Give the service the same clock, so that the service and the
+    /// provider agree on when a lease expires. The dependency injection methods do this.
+    /// </param>
+    [ActivatorUtilitiesConstructor]
+    public RedisLeaderElectionProvider(
+        IOptions<RedisLeaderElectionOptions> options,
+        ILogger<RedisLeaderElectionProvider> logger,
+        TimeProvider timeProvider)
     {
         this.options = options.Value;
         this.logger = logger;
+        this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
 
-        connectionMultiplexer = new Lazy<ConnectionMultiplexer>(() =>
-            ConnectionMultiplexer.Connect(this.options.ConnectionString));
+        connection = new RedisConnection(
+            this.options.ConnectionString,
+            ex => this.logger.LogWarning(ex, "Error closing the Redis connection"));
     }
 
     /// <inheritdoc />
@@ -51,9 +74,9 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = timeProvider.GetUtcNow();
 
             var leaderData = new LeaderData
             {
@@ -101,7 +124,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
 
             // Use Lua script to atomically check and delete only if we are the current leader
@@ -150,7 +173,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
 
             // Use Lua script to atomically check, update, and extend TTL only if we are the current leader
@@ -168,7 +191,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
                 end
                 return 0";
 
-            string now = DateTimeOffset.UtcNow.ToString("O");
+            string now = timeProvider.GetUtcNow().ToString("O");
             string metadataJson = JsonSerializer.Serialize(metadata);
             long leaseMs = (long)options.LeaseDuration.TotalMilliseconds;
 
@@ -209,7 +232,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             string key = GetLeaderKey(electionGroup);
 
             RedisValue value = await database.StringGetAsync(key);
@@ -262,7 +285,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
 
         try
         {
-            IDatabase database = GetDatabase();
+            IDatabase database = await GetDatabaseAsync();
             await database.PingAsync();
             return true;
         }
@@ -273,14 +296,26 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Starts the close of the Redis connection and returns without waiting for it, so that the
+    /// calling thread is not held. Use <see cref="DisposeAsync"/> to wait until the connection is closed.
+    /// </summary>
     public void Dispose()
     {
         if (isDisposed) return;
         isDisposed = true;
 
-        if (connectionMultiplexer.IsValueCreated)
-            connectionMultiplexer.Value.Dispose();
+        connection.Dispose();
+    }
+
+    /// <summary>
+    /// Closes the Redis connection and waits until it is closed.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        isDisposed = true;
+
+        await connection.DisposeAsync().ConfigureAwait(false);
     }
 
     private void ThrowIfDisposed()
@@ -291,9 +326,9 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider
         }
     }
 
-    private IDatabase GetDatabase()
+    private ValueTask<IDatabase> GetDatabaseAsync()
     {
-        return connectionMultiplexer.Value.GetDatabase(options.Database);
+        return connection.GetDatabaseAsync(options.Database);
     }
 
     private string GetLeaderKey(string electionGroup)
