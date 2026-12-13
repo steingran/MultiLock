@@ -14,6 +14,10 @@ namespace MultiLock.ConformanceTests.Providers.AzureBlobStorage;
 /// Checks what the Azure Blob Storage semaphore provider leaves in the container (issue #234), and
 /// the move from the counter blob for each name of earlier versions to the shared counter blobs.
 /// </summary>
+/// <remarks>
+/// These tests have no <c>Category=Conformance</c> trait on purpose: they also run in the main test
+/// job, which collects code coverage, and cover the branches that the internal test hooks reach.
+/// </remarks>
 [Collection(AzureBlobStorageBackend.Collection)]
 public sealed class AzureBlobStorageSemaphoreStorageTests(AzureBlobStorageBackend backend)
 {
@@ -204,6 +208,35 @@ public sealed class AzureBlobStorageSemaphoreStorageTests(AzureBlobStorageBacken
     }
 
     [Fact]
+    public async Task BucketCounterThatIsNotANumber_ShouldGiveNoTokenAndStayAsItIs()
+    {
+        using AzureBlobStorageSemaphoreProvider provider = CreateProvider();
+        string name = Names.Unique("corrupt-bucket");
+        await GetContainerClient().CreateIfNotExistsAsync();
+        BlobClient bucketBlob = GetContainerClient().GetBlobClient(AzureBlobStorageSemaphoreProvider.GetFencingTokenBucketBlobName(name));
+        await bucketBlob.UploadAsync(BinaryData.FromString("not a number"), overwrite: true);
+
+        SemaphoreAcquireResult result = await provider.TryAcquireWithFencingTokenAsync(name, "holder", 1, metadata, slotTimeout);
+
+        result.ShouldBe(SemaphoreAcquireResult.Success(null));
+        (await bucketBlob.DownloadContentAsync()).Value.Content.ToString().ShouldBe("not a number");
+    }
+
+    [Fact]
+    public async Task ReleaseOfAnEmptyHoldersBlob_ShouldDeleteIt()
+    {
+        // An acquisition that stopped after it created the empty holders blob leaves that blob.
+        using AzureBlobStorageSemaphoreProvider provider = CreateProvider();
+        string name = Names.Unique("empty");
+        await GetContainerClient().CreateIfNotExistsAsync();
+        await GetContainerClient().GetBlobClient($"{name}.json").UploadAsync(BinaryData.FromString("{\"Holders\":[]}"));
+
+        await provider.ReleaseAsync(name, "holder");
+
+        (await ListBlobsAsync(name + ".")).ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task NamesInTheSameBucket_ShouldGetIncreasingTokensWhenTheyAcquireAtTheSameTime()
     {
         // Find two names that share a counter blob.
@@ -221,16 +254,21 @@ public sealed class AzureBlobStorageSemaphoreStorageTests(AzureBlobStorageBacken
                 SemaphoreAcquireResult[] results = await Task.WhenAll(providers.Select((provider, i) => Task.Run(() =>
                     provider.TryAcquireWithFencingTokenAsync(i % 2 == 0 ? first : second, $"holder-{i}", 1, metadata, slotTimeout))));
 
+                // A caller can use all its attempts on conflicts and not acquire, which is permitted.
                 foreach (string name in new[] { first, second })
                 {
-                    SemaphoreHolder holder = (await providers[0].GetHoldersAsync(name)).ShouldHaveSingleItem();
-                    long token = holder.FencingToken.ShouldNotBeNull();
-                    token.ShouldBeGreaterThan(lastTokens[name]);
-                    lastTokens[name] = token;
-                    await providers[0].ReleaseAsync(name, holder.HolderId);
+                    IReadOnlyList<SemaphoreHolder> holders = await providers[0].GetHoldersAsync(name);
+                    holders.Count.ShouldBeLessThanOrEqualTo(1);
+                    foreach (SemaphoreHolder holder in holders)
+                    {
+                        long token = holder.FencingToken.ShouldNotBeNull();
+                        token.ShouldBeGreaterThan(lastTokens[name]);
+                        lastTokens[name] = token;
+                        await providers[0].ReleaseAsync(name, holder.HolderId);
+                    }
                 }
 
-                results.Count(r => r.Acquired).ShouldBe(2);
+                results.Count(r => r.Acquired).ShouldBeInRange(1, 2);
             }
         }
         finally
