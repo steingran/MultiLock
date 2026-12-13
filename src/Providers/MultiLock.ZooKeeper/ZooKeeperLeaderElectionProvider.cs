@@ -29,6 +29,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
     private readonly ZooKeeperLeaderElectionOptions options;
     private readonly ILogger<ZooKeeperLeaderElectionProvider> logger;
     private readonly TimeProvider timeProvider;
+    private readonly ZooKeeperRetry retry;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly Dictionary<string, string> activeNodes = new();
     private readonly object nodeLock = new();
@@ -71,6 +72,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
+        retry = new ZooKeeperRetry(this.options.MaxRetries, this.options.RetryDelay, logger);
     }
 
     /// <inheritdoc />
@@ -91,7 +93,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         try
         {
             string electionPath = GetElectionPath(electionGroup);
-            await EnsurePathExistsAsync(electionPath);
+            await EnsurePathExistsAsync(electionPath, cancellationToken);
 
             string createdPath;
             string? existingPath;
@@ -105,7 +107,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             if (existingPath != null)
             {
                 // Check if the existing node still exists
-                Stat? stat = await zooKeeper!.existsAsync(existingPath);
+                Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(existingPath), cancellationToken);
                 if (stat != null)
                 {
                     createdPath = existingPath;
@@ -117,7 +119,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                     {
                         activeNodes.Remove(electionGroup);
                     }
-                    createdPath = await CreateElectionNodeAsync(electionPath, participantId, metadata);
+                    createdPath = await CreateElectionNodeAsync(electionPath, participantId, metadata, cancellationToken);
                     lock (nodeLock)
                     {
                         activeNodes[electionGroup] = createdPath;
@@ -127,7 +129,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             else
             {
                 // Create new node
-                createdPath = await CreateElectionNodeAsync(electionPath, participantId, metadata);
+                createdPath = await CreateElectionNodeAsync(electionPath, participantId, metadata, cancellationToken);
                 lock (nodeLock)
                 {
                     activeNodes[electionGroup] = createdPath;
@@ -136,9 +138,10 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
 
             // Get all children and check if we're the leader (lowest sequence number). Order by the
             // ZooKeeper-assigned sequence suffix, not by the full node name: names are
-            // "{participantId}-{seq}", so a sort by name lets the participant whose ID sorts first
+            // "{participantId}-{guid}-{seq}", so a sort by name lets the participant whose ID sorts first
             // lead while another participant also leads (issue #219).
-            ChildrenResult? children = await zooKeeper!.getChildrenAsync(electionPath);
+            // Do not cancel from here on: the node may be new, and the caller must learn whether it leads.
+            ChildrenResult? children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(electionPath), CancellationToken.None);
             List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
 
             // Extract the node name from the created path
@@ -169,7 +172,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             isInitialized = false;
             throw new LeaderElectionProviderException("ZooKeeper session expired", ex);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error acquiring leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -202,7 +205,16 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             }
 
             // Delete the ephemeral node
-            await zooKeeper!.deleteAsync(nodePath);
+            try
+            {
+                // Do not cancel the delete: the node is no longer tracked, so a canceled delete could
+                // not be repeated, and the node would keep the leadership until the session ends.
+                await retry.ExecuteAsync(() => zooKeeper!.deleteAsync(nodePath), CancellationToken.None);
+            }
+            catch (KeeperException.NoNodeException)
+            {
+                // The node is gone: a retried delete after a connection loss, or the session lost it.
+            }
 
             logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -220,7 +232,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             }
             throw new LeaderElectionProviderException("ZooKeeper session expired", ex);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error releasing leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -252,28 +264,39 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 }
             }
 
-            // Get current data and update heartbeat
-            Stat? stat = await zooKeeper!.existsAsync(nodePath);
-            if (stat == null)
+            // Get current data and update heartbeat. Retry the read and the write together: when the
+            // connection is lost after the write, the write may have been applied, so a retry of only
+            // the write would fail on the version.
+            bool updated = await retry.ExecuteAsync(async () =>
+            {
+                Stat? stat = await zooKeeper!.existsAsync(nodePath);
+                if (stat == null)
+                {
+                    return false;
+                }
+
+                DataResult? result = await zooKeeper.getDataAsync(nodePath);
+                ZooKeeperLeaderData? existingData = JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(result.Data));
+
+                if (existingData?.LeaderId != participantId)
+                {
+                    return false;
+                }
+
+                existingData.LastHeartbeat = timeProvider.GetUtcNow();
+                existingData.Metadata = new Dictionary<string, string>(metadata);
+
+                string json = JsonSerializer.Serialize(existingData);
+                byte[] data = Encoding.UTF8.GetBytes(json);
+
+                await zooKeeper.setDataAsync(nodePath, data, result.Stat.getVersion());
+                return true;
+            }, cancellationToken);
+
+            if (!updated)
             {
                 return false;
             }
-
-            DataResult? result = await zooKeeper.getDataAsync(nodePath);
-            ZooKeeperLeaderData? existingData = JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(result.Data));
-
-            if (existingData?.LeaderId != participantId)
-            {
-                return false;
-            }
-
-            existingData.LastHeartbeat = timeProvider.GetUtcNow();
-            existingData.Metadata = new Dictionary<string, string>(metadata);
-
-            string json = JsonSerializer.Serialize(existingData);
-            byte[] data = Encoding.UTF8.GetBytes(json);
-
-            await zooKeeper.setDataAsync(nodePath, data, stat.getVersion());
 
             logger.LogDebug("Updated heartbeat for leader {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -293,7 +316,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             }
             return false;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error updating heartbeat for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -313,27 +336,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         try
         {
             string electionPath = GetElectionPath(electionGroup);
-
-            // Check if election path exists
-            Stat? pathStat = await zooKeeper!.existsAsync(electionPath);
-            if (pathStat == null)
-            {
-                return null;
-            }
-
-            ChildrenResult? children = await zooKeeper.getChildrenAsync(electionPath);
-            if (children.Children.Count == 0)
-            {
-                return null;
-            }
-
-            // Get the leader (node with lowest sequence number)
-            List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
-            string? leaderNode = sortedChildren[0];
-            string leaderPath = $"{electionPath}/{leaderNode}";
-
-            DataResult? result = await zooKeeper.getDataAsync(leaderPath);
-            ZooKeeperLeaderData? leaderData = JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(result.Data));
+            ZooKeeperLeaderData? leaderData = await retry.ExecuteAsync(() => ReadLeaderDataAsync(electionPath), cancellationToken);
 
             if (leaderData == null)
             {
@@ -353,7 +356,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             isInitialized = false;
             throw new LeaderElectionProviderException("ZooKeeper session expired", ex);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error getting current leader for group {ElectionGroup}", electionGroup);
             throw new LeaderElectionProviderException("Failed to get current leader", ex);
@@ -384,7 +387,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             isInitialized = false;
             return false;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error checking if participant {ParticipantId} is leader in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -576,7 +579,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
 
             if (options.AutoCreateRootPath)
             {
-                await EnsurePathExistsAsync(options.RootPath);
+                await EnsurePathExistsAsync(options.RootPath, cancellationToken);
             }
 
             isInitialized = true;
@@ -588,14 +591,14 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         }
     }
 
-    private async Task EnsurePathExistsAsync(string path)
+    private async Task EnsurePathExistsAsync(string path, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(path) || path == "/")
         {
             return;
         }
 
-        Stat? stat = await zooKeeper!.existsAsync(path);
+        Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(path), cancellationToken);
         if (stat != null)
         {
             return;
@@ -605,12 +608,15 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         string parentPath = path[..path.LastIndexOf('/')];
         if (!string.IsNullOrEmpty(parentPath) && parentPath != "/")
         {
-            await EnsurePathExistsAsync(parentPath);
+            await EnsurePathExistsAsync(parentPath, cancellationToken);
         }
 
         try
         {
-            await zooKeeper.createAsync(path, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+            // A retried create of a node that the lost request created throws NodeExistsException.
+            await retry.ExecuteAsync(
+                () => zooKeeper!.createAsync(path, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT),
+                cancellationToken);
             logger.LogDebug("Created ZooKeeper path: {Path}", path);
         }
         catch (KeeperException.NodeExistsException)
@@ -619,7 +625,34 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         }
     }
 
-    private async Task<string> CreateElectionNodeAsync(string electionPath, string participantId, IReadOnlyDictionary<string, string> metadata)
+    // Reads the data of the leader node: the node with the lowest sequence number.
+    private async Task<ZooKeeperLeaderData?> ReadLeaderDataAsync(string electionPath)
+    {
+        // Check if election path exists
+        Stat? pathStat = await zooKeeper!.existsAsync(electionPath);
+        if (pathStat == null)
+        {
+            return null;
+        }
+
+        ChildrenResult? children = await zooKeeper.getChildrenAsync(electionPath);
+        if (children.Children.Count == 0)
+        {
+            return null;
+        }
+
+        List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
+        string leaderPath = $"{electionPath}/{sortedChildren[0]}";
+
+        DataResult? result = await zooKeeper.getDataAsync(leaderPath);
+        return JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(result.Data));
+    }
+
+    private async Task<string> CreateElectionNodeAsync(
+        string electionPath,
+        string participantId,
+        IReadOnlyDictionary<string, string> metadata,
+        CancellationToken cancellationToken)
     {
         var leaderData = new ZooKeeperLeaderData
         {
@@ -632,9 +665,15 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         string json = JsonSerializer.Serialize(leaderData);
         byte[] data = Encoding.UTF8.GetBytes(json);
 
-        // Create ephemeral sequential node
-        string nodePath = $"{electionPath}/{participantId}-";
-        return await zooKeeper!.createAsync(nodePath, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL);
+        // Create an ephemeral sequential node "{participantId}-{guid}-{seq}". The GUID makes the name
+        // unique, so that a create that is retried after a connection loss can find the node that the
+        // lost request created, instead of creating a second one.
+        string prefix = $"{participantId}-{Guid.NewGuid():N}-";
+        return await retry.CreateSequentialAsync(
+            electionPath,
+            prefix,
+            path => zooKeeper!.createAsync(path, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL),
+            async parent => (await zooKeeper!.getChildrenAsync(parent)).Children);
     }
 
     private string GetElectionPath(string electionGroup)

@@ -246,4 +246,16 @@ public class ProviderOptionsValidationTests
     [InlineData(1200)]   // above 10 minute maximum
     public void ZooKeeperOptions_ConnectionTimeoutOutOfRange_Throws(int seconds) =>
         Should.Throw<ArgumentException>(() => new ZooKeeperSemaphoreOptions { ConnectionTimeout = TimeSpan.FromSeconds(seconds) }.Validate());
+
+    [Theory]
+    [InlineData(-1)]     // negative
+    [InlineData(11)]     // above 10 maximum
+    public void ZooKeeperOptions_MaxRetriesOutOfRange_Throws(int maxRetries) =>
+        Should.Throw<ArgumentException>(() => new ZooKeeperSemaphoreOptions { MaxRetries = maxRetries }.Validate());
+
+    [Theory]
+    [InlineData(-1)]     // negative
+    [InlineData(301)]    // above 5 minute maximum
+    public void ZooKeeperOptions_RetryDelayOutOfRange_Throws(int seconds) =>
+        Should.Throw<ArgumentException>(() => new ZooKeeperSemaphoreOptions { RetryDelay = TimeSpan.FromSeconds(seconds) }.Validate());
 }
