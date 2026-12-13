@@ -198,14 +198,18 @@ internal sealed class LeaseLoop : IAsyncDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 TimeSpan? next = await RunTickAsync(cancellationToken, timer?.Period).ConfigureAwait(false);
-                if (cancellationToken.IsCancellationRequested)
-                    return;
 
+                // Check for the end of the run before the stop. A tick that returned null has ended the run, even
+                // when a stop came in after it returned: for example, a tick that marks a lease as lost starts a
+                // callback that disposes the lease, and that stops this loop. The tick is complete and counts.
                 if (next is null)
                 {
                     endedByItself = true;
                     return;
                 }
+
+                if (cancellationToken.IsCancellationRequested)
+                    return;
 
                 // Set the period only when it changes: setting it starts the period again from now, and an
                 // unchanged period keeps a fixed rate between ticks.
@@ -238,7 +242,8 @@ internal sealed class LeaseLoop : IAsyncDisposable
 
     /// <summary>
     /// Runs one tick. An unexpected error is logged, and the loop continues with the current period. When
-    /// there is no current period yet (the first tick of a run that was due at once), the run ends.
+    /// there is no current period yet (the first tick of a run that was due at once), the run ends. When the
+    /// run is stopped during the tick, the <see cref="OperationCanceledException"/> propagates.
     /// </summary>
     private async Task<TimeSpan?> RunTickAsync(CancellationToken cancellationToken, TimeSpan? currentPeriod)
     {
@@ -249,7 +254,9 @@ internal sealed class LeaseLoop : IAsyncDisposable
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return null;
+            // The run was stopped during the tick. Let RunAsync see the stop: a null result here would end
+            // the run as if the tick had ended it.
+            throw;
         }
         catch (Exception ex)
         {
