@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using MultiLock.ZooKeeper;
 using org.apache.zookeeper;
 using org.apache.zookeeper.data;
@@ -88,5 +89,89 @@ public class ZooKeeperSemaphoreParentTests
                 cancellation.Cancel();
                 throw new KeeperException.NoNodeException("/root/name");
             }, cancellation.Token));
+    }
+
+    [Fact]
+    public async Task DeleteHolder_WhenHolderIsAlreadyGone_StillCleansUpTheParent()
+    {
+        string? parent = null;
+        await ZooKeeperSemaphoreProvider.DeleteHolderAsync(
+            "/root/name/holder-1",
+            path => Task.FromException(new KeeperException.NoNodeException(path)),
+            path =>
+            {
+                parent = path;
+                return Task.CompletedTask;
+            });
+
+        parent.ShouldBe("/root/name");
+    }
+
+    [Fact]
+    public async Task DeleteEmptyParent_WhenZooKeeperFails_LogsAndDoesNotThrow()
+    {
+        bool deleted = false;
+        await ZooKeeperSemaphoreProvider.DeleteEmptyParentAsync(
+            "/root/name",
+            path => Task.FromException<Stat?>(new KeeperException.ConnectionLossException()),
+            (_, _) =>
+            {
+                deleted = true;
+                return Task.CompletedTask;
+            },
+            NullLogger.Instance);
+
+        deleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteHolders_StopsAtTheFirstZooKeeperError_AndDoesNotThrow()
+    {
+        var attempted = new List<string>();
+        await ZooKeeperSemaphoreProvider.DeleteHoldersAsync(
+            ["/root/a/h-1", "/root/b/h-2", "/root/c/h-3"],
+            path =>
+            {
+                attempted.Add(path);
+                return path.Contains("/b/")
+                    ? Task.FromException(new KeeperException.ConnectionLossException())
+                    : Task.CompletedTask;
+            },
+            NullLogger.Instance);
+
+        attempted.ShouldBe(["/root/a/h-1", "/root/b/h-2"]);
+    }
+
+    [Fact]
+    public async Task SweepOnce_DeletesEmptyParentsUnderTheRoot_UntilAskedToStop()
+    {
+        var cleaned = new List<string>();
+        await ZooKeeperSemaphoreProvider.SweepOnceAsync(
+            "/root",
+            _ => Task.FromResult(new List<string> { "a", "b", "c" }),
+            () => cleaned.Count == 2,
+            path =>
+            {
+                cleaned.Add(path);
+                return Task.CompletedTask;
+            },
+            NullLogger.Instance);
+
+        cleaned.ShouldBe(["/root/a", "/root/b"]);
+    }
+
+    [Fact]
+    public async Task SweepOnce_WhenRootIsMissingOrZooKeeperFails_DoesNotThrow()
+    {
+        Exception[] failures = [new KeeperException.NoNodeException("/root"), new KeeperException.ConnectionLossException()];
+        foreach (Exception failure in failures)
+        {
+            await ZooKeeperSemaphoreProvider.SweepOnceAsync(
+                "/root",
+                _ => Task.FromException<List<string>>(failure),
+                () => false,
+                _ => throw new InvalidOperationException("No parent to clean up."),
+                NullLogger.Instance);
+        }
     }
 }
