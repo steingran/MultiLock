@@ -95,6 +95,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
 
             string createdPath;
             string? existingPath;
+            bool reusedNode = false;
 
             // Check if we already have a node for this election group
             lock (nodeLock)
@@ -109,6 +110,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 if (stat != null)
                 {
                     createdPath = existingPath;
+                    reusedNode = true;
                 }
                 else
                 {
@@ -147,6 +149,15 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
 
             if (isLeader)
             {
+                if (reusedNode)
+                {
+                    // The node already existed, so its data holds the time the node was created.
+                    // Acquiring again while leading is a renewal, and a node that became the lowest
+                    // after an earlier node went away starts a term now. In both cases, write the
+                    // time of this acquire and the new metadata (issue #220).
+                    await RenewElectionNodeAsync(createdPath, metadata);
+                }
+
                 logger.LogInformation("Successfully acquired leadership for participant {ParticipantId} in group {ElectionGroup}",
                     participantId, electionGroup);
 
@@ -635,6 +646,24 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         // Create ephemeral sequential node
         string nodePath = $"{electionPath}/{participantId}-";
         return await zooKeeper!.createAsync(nodePath, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL);
+    }
+
+    private async Task RenewElectionNodeAsync(string nodePath, IReadOnlyDictionary<string, string> metadata)
+    {
+        DataResult result = await zooKeeper!.getDataAsync(nodePath);
+        ZooKeeperLeaderData leaderData = JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(result.Data))
+            ?? throw new InvalidOperationException($"The election node {nodePath} has no leader data.");
+
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        leaderData.LeadershipAcquiredAt = now;
+        leaderData.LastHeartbeat = now;
+        leaderData.Metadata = new Dictionary<string, string>(metadata);
+
+        byte[] data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(leaderData));
+
+        // Only this provider's session writes to its own ephemeral node, so the write does not
+        // need a version check.
+        await zooKeeper.setDataAsync(nodePath, data, -1);
     }
 
     private string GetElectionPath(string electionGroup)

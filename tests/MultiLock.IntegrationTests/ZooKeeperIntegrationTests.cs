@@ -547,6 +547,49 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TryAcquireLeadership_WhenFollowerBecomesLeader_SetsLeadershipAcquiredAtToTheTakeover()
+    {
+        // Arrange
+        if (!await IsZooKeeperAvailableAsync())
+            Assert.Fail("ZooKeeper is not available");
+
+        var options = new ZooKeeperLeaderElectionOptions
+        {
+            ConnectionString = connectionString,
+            RootPath = rootPath,
+            SessionTimeout = TimeSpan.FromSeconds(30),
+            ConnectionTimeout = TimeSpan.FromSeconds(10)
+        };
+
+        await using var leader = new ZooKeeperLeaderElectionProvider(Options.Create(options), logger);
+        await using var follower = new ZooKeeperLeaderElectionProvider(Options.Create(options), logger);
+        const string group = "takeover-group";
+
+        (await leader.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        // The follower creates its election node now, behind the leader's node.
+        (await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeFalse();
+        DateTimeOffset beforeTakeover = DateTimeOffset.UtcNow;
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
+
+        await leader.ReleaseLeadershipAsync(group, "participant-1");
+
+        // Act - the follower acquires again, with its existing node, which is now the lowest
+        var takeoverMetadata = new Dictionary<string, string> { { "term", "2" } };
+        bool acquired = await follower.TryAcquireLeadershipAsync(group, "participant-2", takeoverMetadata, TimeSpan.FromMinutes(5));
+
+        // Assert - the term starts at the takeover, not when the follower's node was created
+        acquired.ShouldBeTrue();
+        LeaderInfo current = (await leader.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        current.LeaderId.ShouldBe("participant-2");
+        current.LeadershipAcquiredAt.ShouldBeGreaterThan(beforeTakeover);
+        current.Metadata["term"].ShouldBe("2");
+
+        // Cleanup
+        await follower.ReleaseLeadershipAsync(group, "participant-2");
+    }
+
+    [Fact]
     public async Task GetCurrentLeader_WhenNoLeader_ShouldReturnNull()
     {
         // Arrange

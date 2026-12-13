@@ -51,7 +51,6 @@ public sealed class ZooKeeperLeaderElectionConformanceTests(ZooKeeperBackend bac
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["LE-06"] = new("A second TryAcquireLeadershipAsync by the leader reuses its election node, so LeadershipAcquiredAt keeps the time the node was created (issue #220)."),
         ["LE-18"] = new(ZooKeeperBackend.NoConnectionLossRetry + " (issue #231)", Strict: false),
     };
 
