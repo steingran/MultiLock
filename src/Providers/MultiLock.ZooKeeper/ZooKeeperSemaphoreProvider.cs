@@ -39,6 +39,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
     private readonly ZooKeeperSemaphoreOptions options;
     private readonly ILogger<ZooKeeperSemaphoreProvider> logger;
     private readonly TimeProvider timeProvider;
+    private readonly ZooKeeperRetry retry;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly Dictionary<string, Dictionary<string, string>> activeNodes = new();
     private readonly object nodeLock = new();
@@ -83,6 +84,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
+        retry = new ZooKeeperRetry(this.options.MaxRetries, this.options.RetryDelay, logger);
     }
 
     /// <inheritdoc />
@@ -125,7 +127,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
 
             if (existingPath != null)
             {
-                Stat? stat = await zooKeeper!.existsAsync(existingPath);
+                Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(existingPath), cancellationToken);
                 if (stat != null)
                 {
                     // Already holding a slot
@@ -140,12 +142,12 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
 
             string? createdPath = await RetryOnMissingParentAsync(async () =>
             {
-                await EnsurePathExistsAsync(semaphorePath);
-                ChildrenResult current = await zooKeeper!.getChildrenAsync(semaphorePath);
+                await EnsurePathExistsAsync(semaphorePath, cancellationToken);
+                ChildrenResult current = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(semaphorePath), cancellationToken);
                 if (current.Children.Count >= maxCount)
                     return null;
 
-                return await CreateHolderNodeAsync(semaphorePath, holderId, metadata);
+                return await CreateHolderNodeAsync(semaphorePath, holderId, metadata, cancellationToken);
             }, cancellationToken);
             if (createdPath == null)
                 return SemaphoreAcquireResult.NotAcquired;
@@ -155,7 +157,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             ChildrenResult children;
             try
             {
-                children = await zooKeeper!.getChildrenAsync(semaphorePath);
+                children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(semaphorePath), cancellationToken);
             }
             catch (KeeperException.NoNodeException)
             {
@@ -178,19 +180,20 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             {
                 // We're over the limit or the node disappeared - release our slot
                 RemoveNode(semaphoreName, holderId);
-                await DeleteHolderAsync(zooKeeper, createdPath);
+                // Do not cancel this cleanup: a node that stays would hold a slot until the session ends.
+                await DeleteHolderAsync(zooKeeper!, createdPath, CancellationToken.None);
                 logger.LogDebug("Semaphore {SemaphoreName} became full during acquisition (position={Position}), releasing slot",
                     semaphoreName, position);
                 return SemaphoreAcquireResult.NotAcquired;
             }
 
             // The fencing token is the transaction ID of the create operation of our node.
-            Stat? createdStat = await zooKeeper.existsAsync(createdPath);
+            Stat? createdStat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(createdPath), cancellationToken);
             if (createdStat == null)
             {
                 // The node was deleted after the position check (the session ended): the slot is not held.
                 RemoveNode(semaphoreName, holderId);
-                await DeleteEmptyParentAsync(zooKeeper, semaphorePath);
+                await DeleteEmptyParentAsync(zooKeeper!, semaphorePath);
                 logger.LogDebug("Holder node for {HolderId} in semaphore {SemaphoreName} disappeared during acquisition",
                     holderId, semaphoreName);
                 return SemaphoreAcquireResult.NotAcquired;
@@ -234,7 +237,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
                 return;
             }
 
-            await DeleteHolderAsync(zooKeeper!, nodePath);
+            await DeleteHolderAsync(zooKeeper!, nodePath, cancellationToken);
             logger.LogInformation("Holder {HolderId} released slot in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
         }
@@ -243,7 +246,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             HandleSessionExpired(ex, "releasing slot", holderId, semaphoreName);
             throw new SemaphoreProviderException("ZooKeeper session expired", ex);
         }
-        catch (Exception ex) when (ex is not SemaphoreException)
+        catch (Exception ex) when (ex is not (SemaphoreException or OperationCanceledException))
         {
             logger.LogError(ex, "Error releasing slot for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
@@ -270,20 +273,29 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             if (nodePath == null)
                 return false;
 
-            DataResult? result = await zooKeeper!.getDataAsync(nodePath);
-            if (result?.Data == null)
+            // Retry the read and the write together: when the connection is lost after the write, the
+            // write may have been applied, so a retry of only the write would fail on the version and
+            // report the slot as lost.
+            bool updated = await retry.ExecuteAsync(async () =>
+            {
+                DataResult? result = await zooKeeper!.getDataAsync(nodePath);
+                if (result?.Data == null)
+                    return false;
+
+                HolderData? existingData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(result.Data));
+                if (existingData?.HolderId != holderId)
+                    return false;
+
+                existingData.LastHeartbeat = timeProvider.GetUtcNow();
+                existingData.Metadata = new Dictionary<string, string>(metadata);
+
+                string json = JsonSerializer.Serialize(existingData);
+                byte[] data = Encoding.UTF8.GetBytes(json);
+                await zooKeeper.setDataAsync(nodePath, data, result.Stat.getVersion());
+                return true;
+            }, cancellationToken);
+            if (!updated)
                 return false;
-
-            HolderData? existingData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(result.Data));
-            if (existingData?.HolderId != holderId)
-                return false;
-
-            existingData.LastHeartbeat = timeProvider.GetUtcNow();
-            existingData.Metadata = new Dictionary<string, string>(metadata);
-
-            string json = JsonSerializer.Serialize(existingData);
-            byte[] data = Encoding.UTF8.GetBytes(json);
-            await zooKeeper.setDataAsync(nodePath, data, result.Stat.getVersion());
 
             logger.LogDebug("Updated heartbeat for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
@@ -304,7 +316,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
                 holderId, semaphoreName);
             return false;
         }
-        catch (Exception ex) when (ex is not SemaphoreException)
+        catch (Exception ex) when (ex is not (SemaphoreException or OperationCanceledException))
         {
             logger.LogError(ex, "Error updating heartbeat for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
@@ -327,7 +339,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             // ZooKeeper ephemeral nodes are automatically deleted when the session expires,
             // so counting children gives the live holder count without additional filtering.
             string semaphorePath = GetSemaphorePath(semaphoreName);
-            Stat? pathStat = await zooKeeper!.existsAsync(semaphorePath);
+            Stat? pathStat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(semaphorePath), cancellationToken);
             return pathStat?.getNumChildren() ?? 0;
         }
         catch (KeeperException.SessionExpiredException ex)
@@ -338,7 +350,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             isInitialized = false;
             throw new SemaphoreProviderException("ZooKeeper session expired", ex);
         }
-        catch (Exception ex) when (ex is not SemaphoreException)
+        catch (Exception ex) when (ex is not (SemaphoreException or OperationCanceledException))
         {
             logger.LogError(ex, "Error getting count for semaphore {SemaphoreName}", semaphoreName);
             throw new SemaphoreProviderException("Failed to get semaphore count", ex);
@@ -357,7 +369,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         try
         {
             string semaphorePath = GetSemaphorePath(semaphoreName);
-            ChildrenResult children = await zooKeeper!.getChildrenAsync(semaphorePath);
+            ChildrenResult children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(semaphorePath), cancellationToken);
             var holders = new List<SemaphoreHolder>();
 
             foreach (string child in children.Children)
@@ -365,7 +377,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
                 string childPath = $"{semaphorePath}/{child}";
                 try
                 {
-                    DataResult? result = await zooKeeper.getDataAsync(childPath);
+                    DataResult? result = await retry.ExecuteAsync(() => zooKeeper!.getDataAsync(childPath), cancellationToken);
                     HolderData? holderData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(result.Data));
                     if (holderData != null)
                     {
@@ -399,7 +411,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             isInitialized = false;
             throw new SemaphoreProviderException("ZooKeeper session expired", ex);
         }
-        catch (Exception ex) when (ex is not SemaphoreException)
+        catch (Exception ex) when (ex is not (SemaphoreException or OperationCanceledException))
         {
             logger.LogError(ex, "Error getting holders for semaphore {SemaphoreName}", semaphoreName);
             throw new SemaphoreProviderException("Failed to get semaphore holders", ex);
@@ -423,7 +435,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             if (nodePath == null)
                 return false;
 
-            Stat? stat = await zooKeeper!.existsAsync(nodePath);
+            Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(nodePath), cancellationToken);
             return stat != null;
         }
         catch (KeeperException.SessionExpiredException ex)
@@ -431,7 +443,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             HandleSessionExpired(ex, "checking holding status", holderId, semaphoreName);
             return false;
         }
-        catch (Exception ex) when (ex is not SemaphoreException)
+        catch (Exception ex) when (ex is not (SemaphoreException or OperationCanceledException))
         {
             logger.LogError(ex, "Error checking if holder {HolderId} is holding semaphore {SemaphoreName}",
                 holderId, semaphoreName);
@@ -481,7 +493,11 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
                     paths = activeNodes.Values.SelectMany(nodes => nodes.Values).ToArray();
 
                 ZooKeeperClient client = zooKeeper;
-                await DeleteHoldersAsync(paths, path => DeleteHolderAsync(client, path), logger).ConfigureAwait(false);
+                // No retries here: dispose must not wait, and the session cleanup removes what is left.
+                await DeleteHoldersAsync(
+                    paths,
+                    path => DeleteHolderAsync(path, holder => client.deleteAsync(holder), parent => DeleteEmptyParentAsync(client, parent)),
+                    logger).ConfigureAwait(false);
             }
 
             try
@@ -618,7 +634,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             }
 
             if (options.AutoCreateRootPath)
-                await EnsurePathExistsAsync(options.RootPath);
+                await EnsurePathExistsAsync(options.RootPath, cancellationToken);
 
             isInitialized = true;
             if (cleanupTimer == null && options.RootPath != "/" && !isDisposed)
@@ -658,8 +674,13 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         return null;
     }
 
-    private Task DeleteHolderAsync(ZooKeeperClient client, string path) =>
-        DeleteHolderAsync(path, holder => client.deleteAsync(holder), parent => DeleteEmptyParentAsync(client, parent));
+    // A delete that is retried after a connection loss throws NoNodeException when the lost request
+    // deleted the node; DeleteHolderAsync accepts that.
+    private Task DeleteHolderAsync(ZooKeeperClient client, string path, CancellationToken cancellationToken) =>
+        DeleteHolderAsync(
+            path,
+            holder => retry.ExecuteAsync(() => client.deleteAsync(holder), cancellationToken),
+            parent => DeleteEmptyParentAsync(client, parent));
 
     private Task DeleteEmptyParentAsync(ZooKeeperClient client, string path) =>
         DeleteEmptyParentAsync(path, parent => client.existsAsync(parent), client.deleteAsync, logger);
@@ -771,22 +792,25 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         }
     }
 
-    private async Task EnsurePathExistsAsync(string path)
+    private async Task EnsurePathExistsAsync(string path, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(path) || path == "/")
             return;
 
-        Stat? stat = await zooKeeper!.existsAsync(path);
+        Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(path), cancellationToken);
         if (stat != null)
             return;
 
         string parentPath = path[..path.LastIndexOf('/')];
         if (!string.IsNullOrEmpty(parentPath) && parentPath != "/")
-            await EnsurePathExistsAsync(parentPath);
+            await EnsurePathExistsAsync(parentPath, cancellationToken);
 
         try
         {
-            await zooKeeper.createAsync(path, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+            // A retried create of a node that the lost request created throws NodeExistsException.
+            await retry.ExecuteAsync(
+                () => zooKeeper!.createAsync(path, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT),
+                cancellationToken);
             logger.LogDebug("Created ZooKeeper path: {Path}", path);
         }
         catch (KeeperException.NodeExistsException)
@@ -798,7 +822,8 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
     private async Task<string> CreateHolderNodeAsync(
         string semaphorePath,
         string holderId,
-        IReadOnlyDictionary<string, string> metadata)
+        IReadOnlyDictionary<string, string> metadata,
+        CancellationToken cancellationToken)
     {
         var holderData = new HolderData
         {
@@ -812,8 +837,15 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         byte[] data = Encoding.UTF8.GetBytes(json);
 
         // Recreating the parent resets its sequence. A stale path must never refer to a new slot.
-        string nodePath = $"{semaphorePath}/{holderId}-{Guid.NewGuid():N}-";
-        return await zooKeeper!.createAsync(nodePath, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL);
+        // The GUID also lets a create that is retried after a connection loss find the node that the
+        // lost request created, instead of creating a second one.
+        string prefix = $"{holderId}-{Guid.NewGuid():N}-";
+        return await retry.CreateSequentialAsync(
+            semaphorePath,
+            prefix,
+            path => zooKeeper!.createAsync(path, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL),
+            async parent => (await zooKeeper!.getChildrenAsync(parent)).Children,
+            cancellationToken);
     }
 
     private string GetSemaphorePath(string semaphoreName)

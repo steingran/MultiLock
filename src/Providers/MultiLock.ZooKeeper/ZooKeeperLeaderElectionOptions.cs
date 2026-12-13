@@ -32,13 +32,16 @@ public sealed class ZooKeeperLeaderElectionOptions
     public TimeSpan ConnectionTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Gets or sets the retry policy for ZooKeeper operations.
+    /// Gets or sets how many times an operation is retried after a ZooKeeper connection loss.
+    /// The client reconnects and keeps its session after a connection loss, so the operation can be
+    /// sent again. 0 turns retries off.
     /// Default is 3 retries with exponential backoff.
     /// </summary>
     public int MaxRetries { get; set; } = 3;
 
     /// <summary>
-    /// Gets or sets the base delay for retry operations.
+    /// Gets or sets the delay before the first retry after a connection loss. The delay doubles for
+    /// each next retry.
     /// Default is 1 second.
     /// </summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(1);
