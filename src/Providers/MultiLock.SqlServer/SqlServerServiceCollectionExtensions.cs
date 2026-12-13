@@ -207,6 +207,58 @@ public static class SqlServerServiceCollectionExtensions
             configureSemaphoreOptions);
     }
 
+    // Semaphore Factory Methods
+
+    /// <summary>
+    /// Adds a SQL Server semaphore factory to the dependency injection container: semaphores on keys that are known
+    /// only at run time, for example a lock on <c>order:123</c>. The factory gets its own provider and its own
+    /// provider options.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the factory. Resolve the factory with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreFactory"/>.
+    /// The name is also the namespace of its keys in the store: the key <c>123</c> of the factory <c>orders</c> is the
+    /// semaphore <c>orders.123</c>.
+    /// </param>
+    /// <param name="configureOptions">An action to configure the SQL Server options of this factory.</param>
+    /// <param name="configureFactoryOptions">An action to configure the options of this factory.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a factory with the same name is already registered.</exception>
+    public static IServiceCollection AddSqlServerSemaphoreFactory(
+        this IServiceCollection services,
+        string name,
+        Action<SqlServerSemaphoreOptions> configureOptions,
+        Action<SemaphoreFactoryOptions>? configureFactoryOptions = null)
+    {
+        return services.AddSemaphoreFactory<SqlServerSemaphoreProvider, SqlServerSemaphoreOptions>(name, configureOptions, configureFactoryOptions);
+    }
+
+    /// <summary>
+    /// Adds a SQL Server semaphore factory to the dependency injection container: semaphores on keys that are known
+    /// only at run time, for example a lock on <c>order:123</c>.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="name">
+    /// The name of the factory. Resolve the factory with <c>[FromKeyedServices(name)]</c> <see cref="ISemaphoreFactory"/>.
+    /// The name is also the namespace of its keys in the store: the key <c>123</c> of the factory <c>orders</c> is the
+    /// semaphore <c>orders.123</c>.
+    /// </param>
+    /// <param name="connectionString">The SQL Server connection string.</param>
+    /// <param name="configureFactoryOptions">An action to configure the options of this factory.</param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when a factory with the same name is already registered.</exception>
+    public static IServiceCollection AddSqlServerSemaphoreFactory(
+        this IServiceCollection services,
+        string name,
+        string connectionString,
+        Action<SemaphoreFactoryOptions>? configureFactoryOptions = null)
+    {
+        return services.AddSqlServerSemaphoreFactory(
+            name,
+            options => options.ConnectionString = connectionString,
+            configureFactoryOptions);
+    }
+
     private static SqlServerSemaphoreProvider CreateKeyedSemaphoreProvider(IServiceProvider serviceProvider, string name)
     {
         SqlServerSemaphoreOptions options = serviceProvider.GetRequiredService<IOptionsMonitor<SqlServerSemaphoreOptions>>().Get(name);
