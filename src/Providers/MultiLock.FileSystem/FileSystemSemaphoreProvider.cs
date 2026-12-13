@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+﻿using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -14,9 +15,10 @@ namespace MultiLock.FileSystem;
 /// <remarks>
 /// <para>
 /// Each semaphore name has a directory with one file for each holder. The directory exists only
-/// while the semaphore has holders: the provider removes it when the last holder releases its slot,
-/// and a cleanup that runs about every five minutes removes the directories of names whose holders
-/// all expired.
+/// while the semaphore has holders: the provider removes it when the last holder releases its slot.
+/// The directories of names whose holders all expired (for example after a process stopped) are
+/// removed by a cleanup that an acquisition starts, at most once in five minutes for each provider
+/// instance. The cleanup judges each holder by the slot timeout in its file.
 /// </para>
 /// <para>
 /// The names share a fixed set of <see cref="StripeCount"/> stripes in the subdirectory
@@ -65,8 +67,9 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
     private readonly TimeProvider timeProvider;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
     private readonly object fileLock = new();
-    private long lastSweepTicks;
-    private int isSweeping;
+    private long lastCleanupTicks;
+    private int isCleaningUp;
+    private string? cleanupResumeAfter;
     private volatile bool isInitialized;
     private volatile bool isDisposed;
 
@@ -103,7 +106,7 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
         this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         this.options.Validate();
-        lastSweepTicks = this.timeProvider.GetUtcNow().UtcTicks;
+        lastCleanupTicks = this.timeProvider.GetUtcNow().UtcTicks;
     }
 
     /// <summary>
@@ -111,6 +114,12 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
     /// runs at the end of an acquisition when this time has passed since the last cleanup.
     /// </summary>
     internal TimeSpan ExpiredNameCleanupInterval { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Gets or sets how long one cleanup of expired names can work (real time) before it stops and
+    /// leaves the rest to the next acquisition.
+    /// </summary>
+    internal TimeSpan ExpiredNameCleanupBudget { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
     /// Gets or sets the method that deletes an empty name directory. Tests replace it to simulate
@@ -544,10 +553,17 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
 
     /// <summary>
     /// Removes the directories of names whose holders all expired, each by the slot timeout that it
-    /// gave, and the directories of names without holders. The provider calls it about every
-    /// <see cref="ExpiredNameCleanupInterval"/>; tests call it directly.
+    /// gave, and the directories of names without holders. The provider calls it from an
+    /// acquisition, at most once in <see cref="ExpiredNameCleanupInterval"/>; tests call it directly.
     /// </summary>
-    internal async Task CleanUpExpiredNamesAsync()
+    /// <remarks>
+    /// The directories are processed in name order. When the work takes longer than
+    /// <see cref="ExpiredNameCleanupBudget"/>, the call stops after the current directory, and the
+    /// next call continues after it. So one acquisition is not delayed for long, also when the
+    /// directory has many names (for example the names of an earlier version, after an upgrade).
+    /// </remarks>
+    /// <returns>True if all directories were processed; false if the call stopped on the budget.</returns>
+    internal async Task<bool> CleanUpExpiredNamesAsync()
     {
         string[] directories;
         try
@@ -556,69 +572,91 @@ public sealed class FileSystemSemaphoreProvider : IFencingTokenSemaphoreProvider
         }
         catch (DirectoryNotFoundException)
         {
-            return;
+            return true;
         }
 
-        foreach (string semaphoreDir in directories)
+        // Only directories that can belong to a semaphore name. This also skips the stripe directory.
+        string[] names = directories
+            .Where(directory => IsSemaphoreDirectoryName(Path.GetFileName(directory)))
+            .Where(directory => cleanupResumeAfter == null || string.CompareOrdinal(directory, cleanupResumeAfter) > 0)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        for (int i = 0; i < names.Length; i++)
         {
             if (isDisposed)
+                return true;
+
+            await CleanUpNameDirectoryAsync(names[i]);
+
+            // Stop on the budget, unless this was the last directory. The next call continues
+            // after this directory.
+            if (i < names.Length - 1 && stopwatch.Elapsed >= ExpiredNameCleanupBudget)
+            {
+                cleanupResumeAfter = names[i];
+                return false;
+            }
+        }
+
+        cleanupResumeAfter = null;
+        return true;
+    }
+
+    private async Task CleanUpNameDirectoryAsync(string semaphoreDir)
+    {
+        try
+        {
+            // A first check without the lock, so that names in use cost no lock.
+            if (!HasOnlyExpiredHolders(semaphoreDir))
                 return;
 
-            // Only directories that can belong to a semaphore name. This also skips the stripe directory.
-            if (!IsSemaphoreDirectoryName(Path.GetFileName(semaphoreDir)))
-                continue;
+            int stripe = GetStripe(semaphoreDir);
+            await using FileStream stripeLock = await AcquireStripeLockAsync(stripe, CancellationToken.None);
 
-            try
+            // Check again: a holder can have acquired a slot or sent a heartbeat in the meantime.
+            if (!HasOnlyExpiredHolders(semaphoreDir))
+                return;
+
+            foreach (string filePath in GetHolderFiles(semaphoreDir))
             {
-                // A first check without the lock, so that names in use cost no lock.
-                if (!HasOnlyExpiredHolders(semaphoreDir))
-                    continue;
-
-                int stripe = GetStripe(semaphoreDir);
-                await using FileStream stripeLock = await AcquireStripeLockAsync(stripe, CancellationToken.None);
-
-                // Check again: a holder can have acquired a slot or sent a heartbeat in the meantime.
-                if (!HasOnlyExpiredHolders(semaphoreDir))
-                    continue;
-
-                foreach (string filePath in GetHolderFiles(semaphoreDir))
-                {
-                    File.Delete(filePath);
-                    logger.LogDebug("Cleaned up expired holder file {FilePath}", filePath);
-                }
-
-                TryRemoveNameDirectory(semaphoreDir, stripe);
+                File.Delete(filePath);
+                logger.LogDebug("Cleaned up expired holder file {FilePath}", filePath);
             }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Error cleaning up semaphore directory {DirectoryPath}", semaphoreDir);
-            }
+
+            TryRemoveNameDirectory(semaphoreDir, stripe);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Error cleaning up semaphore directory {DirectoryPath}", semaphoreDir);
         }
     }
 
     private async Task CleanUpExpiredNamesIfDueAsync()
     {
         DateTimeOffset now = timeProvider.GetUtcNow();
-        if (now.UtcTicks - Interlocked.Read(ref lastSweepTicks) < ExpiredNameCleanupInterval.Ticks)
+        if (now.UtcTicks - Interlocked.Read(ref lastCleanupTicks) < ExpiredNameCleanupInterval.Ticks)
             return;
 
         // One cleanup at a time in this provider instance.
-        if (Interlocked.CompareExchange(ref isSweeping, 1, 0) != 0)
+        if (Interlocked.CompareExchange(ref isCleaningUp, 1, 0) != 0)
             return;
 
         try
         {
-            Interlocked.Exchange(ref lastSweepTicks, now.UtcTicks);
-            await CleanUpExpiredNamesAsync();
+            // If the cleanup stopped on the budget, the next acquisition continues it.
+            if (await CleanUpExpiredNamesAsync())
+                Interlocked.Exchange(ref lastCleanupTicks, now.UtcTicks);
         }
         catch (Exception ex)
         {
             // The cleanup must never fail the acquisition that started it.
             logger.LogWarning(ex, "Error cleaning up expired semaphore names");
+            Interlocked.Exchange(ref lastCleanupTicks, now.UtcTicks);
         }
         finally
         {
-            Interlocked.Exchange(ref isSweeping, 0);
+            Interlocked.Exchange(ref isCleaningUp, 0);
         }
     }
 

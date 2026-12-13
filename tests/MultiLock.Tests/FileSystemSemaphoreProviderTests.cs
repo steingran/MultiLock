@@ -659,4 +659,42 @@ public class FileSystemSemaphoreProviderTests : IDisposable
 
         await Should.NotThrowAsync(() => p.CleanUpExpiredNamesAsync());
     }
+
+    [Fact]
+    public async Task TryAcquireAsync_CleanupThatStopsOnBudget_IsContinuedByTheNextAcquisitions()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var p = new FileSystemSemaphoreProvider(
+            Options.Create(new FileSystemSemaphoreOptions { DirectoryPath = directoryPath }),
+            loggerFactory.CreateLogger<FileSystemSemaphoreProvider>(),
+            clock);
+
+        // With no budget, each cleanup processes one directory.
+        p.ExpiredNameCleanupBudget = TimeSpan.Zero;
+        WriteLegacyDirectory("a1", "1");
+        WriteLegacyDirectory("a2", "2");
+        WriteLegacyDirectory("a3", "3");
+        await p.TryAcquireAsync("x", "h1", 1, NoMeta, TimeSpan.FromMinutes(10));
+        clock.Advance(p.ExpiredNameCleanupInterval);
+
+        string[] Left() => EntriesInBaseDirectory().Where(e => e.StartsWith('a')).Order().ToArray();
+
+        await p.TryAcquireAsync("x", "h1", 1, NoMeta, TimeSpan.FromMinutes(10));
+        Left().ShouldBe(["a2", "a3"]);
+        await p.TryAcquireAsync("x", "h1", 1, NoMeta, TimeSpan.FromMinutes(10));
+        Left().ShouldBe(["a3"]);
+        await p.TryAcquireAsync("x", "h1", 1, NoMeta, TimeSpan.FromMinutes(10));
+        Left().ShouldBeEmpty();
+
+        // The next call processes "x" (in use, it stays) and completes the cleanup; the one after
+        // it does not start a cleanup, because the interval has not passed again.
+        await p.TryAcquireAsync("x", "h1", 1, NoMeta, TimeSpan.FromMinutes(10));
+        WriteLegacyDirectory("b1", "1");
+        await p.TryAcquireAsync("x", "h1", 1, NoMeta, TimeSpan.FromMinutes(10));
+        Directory.Exists(Path.Combine(directoryPath, "b1")).ShouldBeTrue();
+        Directory.Exists(Path.Combine(directoryPath, "x")).ShouldBeTrue();
+
+        // The counters of the removed names were kept: a3 had 3.
+        (await p.TryAcquireWithFencingTokenAsync("a3", "h1", 1, NoMeta, TimeSpan.FromMinutes(10))).FencingToken!.Value.ShouldBeGreaterThan(3);
+    }
 }

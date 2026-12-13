@@ -446,7 +446,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 | Consul | Nothing. The token is the Raft index of the write. |
 | Redis | The counter key `{prefix:name}:fencing`. |
 | Azure Blob Storage | The holders blob and the counter blob. |
-| File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and about every five minutes it removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
+| File System | Nothing for the key. The provider removes the directory of a name when the last holder releases it, and a cleanup that an acquisition starts, at most once in five minutes, removes the directories of names whose holders all expired. All names share 256 stripes in the `~stripes` directory, each with a lock file and a counter file, so the directory never has more than 512 such files. |
 | ZooKeeper | The parent node of the semaphore. |
 | In-Memory | One entry in memory, until the process stops. |
 
