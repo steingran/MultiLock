@@ -116,6 +116,44 @@ public class ConsulIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task HeartbeatAndRelease_WithACanceledToken_ThrowOperationCanceledException()
+    {
+        // Arrange: hold leadership, so the heartbeat and the release get as far as the call to Consul.
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        var options = new ConsulLeaderElectionOptions
+        {
+            Address = "http://localhost:8500",
+            KeyPrefix = keyPrefix,
+            SessionTtl = TimeSpan.FromSeconds(60),
+            SessionLockDelay = TimeSpan.FromSeconds(15)
+        };
+
+        using var provider = new ConsulLeaderElectionProvider(
+            Options.Create(options),
+            logger);
+
+        var metadata = new Dictionary<string, string>();
+        bool acquired = await provider.TryAcquireLeadershipAsync(
+            "canceled-group",
+            "participant-1",
+            metadata,
+            TimeSpan.FromMinutes(5));
+        acquired.ShouldBeTrue();
+
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Act & Assert: the cancellation must not be wrapped in LeaderElectionProviderException (issue #229).
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.UpdateHeartbeatAsync("canceled-group", "participant-1", metadata, canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.ReleaseLeadershipAsync("canceled-group", "participant-1", canceled.Token));
+    }
+
+    [Fact]
     public async Task TryAcquireLeadership_WhenAlreadyAcquired_ShouldReturnFalse()
     {
         // Arrange
