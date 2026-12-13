@@ -165,7 +165,11 @@ template: |
   **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
 
 replacers:
-  # Remove conventional commit prefixes from titles
-  - search: '/^(feat|fix|docs|style|refactor|perf|test|chore)(\(.+\))?:\s*/i'
+  # Remove conventional commit prefixes, such as 'fix:', 'feat(redis):' or 'fix!:', from
+  # each pull request title. 'change-title' runs on the title before it is put into
+  # change-template, so '^' matches the start of the title. Categories, labels and the
+  # version are taken from the original title and labels, so this changes only the text.
+  - target: change-title
+    search: '/^(feat|fix|docs|style|refactor|perf|test|chore|build|ci|revert)(\([^)]*\))?!?:\s*/i'
     replace: ''
 
