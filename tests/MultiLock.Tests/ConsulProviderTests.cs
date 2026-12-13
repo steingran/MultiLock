@@ -183,4 +183,26 @@ public class ConsulProviderTests
         await Assert.ThrowsAsync<ObjectDisposedException>(
             () => provider.IsLeaderAsync("test", "participant"));
     }
+
+    [Fact]
+    public async Task Methods_WithACanceledToken_ThrowOperationCanceledException()
+    {
+        // Arrange
+        await using var provider = new ConsulLeaderElectionProvider(
+            Options.Create(options),
+            logger);
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+        var metadata = new Dictionary<string, string>();
+
+        // Act & Assert: the cancellation must not be wrapped in LeaderElectionProviderException (issue #229).
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.TryAcquireLeadershipAsync("test", "participant", metadata, TimeSpan.FromMinutes(1), canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.GetCurrentLeaderAsync("test", canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.IsLeaderAsync("test", "participant", canceled.Token));
+    }
 }

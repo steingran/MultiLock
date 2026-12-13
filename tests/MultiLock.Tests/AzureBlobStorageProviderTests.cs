@@ -154,4 +154,32 @@ public class AzureBlobStorageProviderTests
         await Assert.ThrowsAsync<ObjectDisposedException>(
             () => provider.IsLeaderAsync("test", "participant"));
     }
+
+    [Fact]
+    public async Task Methods_WithACanceledToken_ThrowOperationCanceledException()
+    {
+        // Arrange
+        using var provider = new AzureBlobStorageLeaderElectionProvider(
+            Options.Create(options),
+            logger);
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+        var metadata = new Dictionary<string, string>();
+
+        // Act & Assert: the cancellation must not be wrapped in LeaderElectionProviderException (issue #229).
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.TryAcquireLeadershipAsync("test", "participant", metadata, TimeSpan.FromMinutes(1), canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.GetCurrentLeaderAsync("test", canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.UpdateHeartbeatAsync("test", "participant", metadata, canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.ReleaseLeadershipAsync("test", "participant", canceled.Token));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.IsLeaderAsync("test", "participant", canceled.Token));
+    }
 }

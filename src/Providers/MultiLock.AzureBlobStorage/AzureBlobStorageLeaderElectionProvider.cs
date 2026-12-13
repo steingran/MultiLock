@@ -124,7 +124,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
                 participantId, electionGroup, ex.Message);
             return false;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error acquiring leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -170,7 +170,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             logger.LogDebug("Lease already released for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error releasing leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -241,7 +241,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             }
             return false;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error updating heartbeat for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -281,7 +281,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         {
             return null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error getting current leader for group {ElectionGroup}", electionGroup);
             throw new LeaderElectionProviderException("Failed to get current leader", ex);
