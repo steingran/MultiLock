@@ -9,11 +9,6 @@ namespace MultiLock.ConformanceTests.Providers.InMemory;
 
 public sealed class InMemoryLeaderElectionConformanceTests : LeaderElectionConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["LE-19"] = new("The provider completes synchronously and does not check the cancellation token (issue #230)."),
-    };
-
     private readonly InMemoryLeaderElectionProvider shared = new(TestLogging.For<InMemoryLeaderElectionProvider>());
 
     protected override LeaseTiming Timing { get; } = LeaseTiming.FromCallerTimeout(TimeSpan.FromSeconds(2));
@@ -29,11 +24,6 @@ public sealed class InMemoryLeaderElectionConformanceTests : LeaderElectionConfo
 
 public sealed class InMemorySemaphoreConformanceTests : FencingTokenSemaphoreConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["SEM-16"] = new("The provider completes synchronously and does not check the cancellation token (issue #230)."),
-    };
-
     private readonly InMemorySemaphoreProvider shared = new(TestLogging.For<InMemorySemaphoreProvider>());
 
     protected override LeaseTiming Timing { get; } = LeaseTiming.FromCallerTimeout(TimeSpan.FromSeconds(2));

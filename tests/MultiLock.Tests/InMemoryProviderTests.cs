@@ -274,4 +274,27 @@ public class InMemoryProviderTests : IDisposable
         await Assert.ThrowsAsync<ObjectDisposedException>(
             () => testProvider.IsLeaderAsync("test", "participant"));
     }
+
+    [Fact]
+    public async Task Methods_WithACanceledToken_ThrowOperationCanceledExceptionAndChangeNothing()
+    {
+        // Arrange
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+        var metadata = new Dictionary<string, string>();
+
+        // Act & Assert (issue #230)
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.TryAcquireLeadershipAsync("group", "participant", metadata, TimeSpan.FromMinutes(1), canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.GetCurrentLeaderAsync("group", canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.IsLeaderAsync("group", "participant", canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.UpdateHeartbeatAsync("group", "participant", metadata, canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.ReleaseLeadershipAsync("group", "participant", canceled.Token));
+
+        (await provider.GetCurrentLeaderAsync("group")).ShouldBeNull();
+    }
 }

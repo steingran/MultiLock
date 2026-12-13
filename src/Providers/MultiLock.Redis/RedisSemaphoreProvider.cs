@@ -99,6 +99,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
         ParameterValidation.ValidateMaxCount(maxCount);
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateSlotTimeout(slotTimeout);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -227,6 +228,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -264,6 +266,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
         ParameterValidation.ValidateMetadata(metadata);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -320,6 +323,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
     {
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -345,6 +349,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
     {
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -408,6 +413,7 @@ public sealed class RedisSemaphoreProvider : IFencingTokenSemaphoreProvider, IAs
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {

@@ -520,5 +520,30 @@ public class InMemorySemaphoreProviderTests : IDisposable
         refused.Acquired.ShouldBeFalse();
         next.FencingToken.ShouldBe(first.FencingToken + 1);
     }
-}
 
+    [Fact]
+    public async Task Methods_WithACanceledToken_ThrowOperationCanceledExceptionAndChangeNothing()
+    {
+        // Arrange
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+        var metadata = new Dictionary<string, string>();
+        TimeSpan slotTimeout = TimeSpan.FromMinutes(1);
+
+        // Act & Assert (issue #230)
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.TryAcquireAsync("semaphore", "holder", 1, metadata, slotTimeout, canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.GetHoldersAsync("semaphore", canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.GetCurrentCountAsync("semaphore", slotTimeout, canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.IsHoldingAsync("semaphore", "holder", canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.UpdateHeartbeatAsync("semaphore", "holder", metadata, canceled.Token));
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => provider.ReleaseAsync("semaphore", "holder", canceled.Token));
+
+        (await provider.GetCurrentCountAsync("semaphore", slotTimeout)).ShouldBe(0);
+    }
+}

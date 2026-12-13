@@ -90,6 +90,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
         ParameterValidation.ValidateMaxCount(maxCount);
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateSlotTimeout(slotTimeout);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<SemaphoreAcquireResult>(cancellationToken);
 
         lock (@lock)
         {
@@ -157,6 +159,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled(cancellationToken);
 
         lock (@lock)
         {
@@ -190,6 +194,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
         ParameterValidation.ValidateMetadata(metadata);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
 
         lock (@lock)
         {
@@ -234,6 +240,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateSlotTimeout(slotTimeout);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<int>(cancellationToken);
 
         lock (@lock)
         {
@@ -255,6 +263,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
     {
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<IReadOnlyList<SemaphoreHolder>>(cancellationToken);
 
         lock (@lock)
         {
@@ -283,6 +293,8 @@ public sealed class InMemorySemaphoreProvider : IFencingTokenSemaphoreProvider
         ThrowIfDisposed();
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
 
         lock (@lock)
         {
