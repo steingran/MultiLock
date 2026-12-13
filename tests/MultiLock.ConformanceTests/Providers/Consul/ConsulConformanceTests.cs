@@ -42,7 +42,6 @@ public sealed class ConsulLeaderElectionConformanceTests(ConsulBackend backend) 
         ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader creates a new session, which cannot lock the key that the first session holds, and returns false (issue #226)."),
         ["LE-09"] = new("GetCurrentLeaderAsync and IsLeaderAsync read the key without checking that a session still locks it, so they report the leader after it released (or its session expired) (issue #225)."),
         ["LE-11"] = new("Same cause as LE-09: the released leader is still reported (issue #225)."),
-        ["LE-19"] = new("Catches the OperationCanceledException of a canceled call and throws LeaderElectionProviderException instead (issue #229)."),
     };
 
     protected override LeaseTiming Timing { get; } = new(ConsulBackend.SessionTtl, ConsulBackend.ExpiryWindow);
