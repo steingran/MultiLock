@@ -1,68 +1,95 @@
 name-template: 'v$RESOLVED_VERSION'
 tag-template: 'v$RESOLVED_VERSION'
 
+# Release Drafter v7 category model. Categories are evaluated in order:
+# - 'changelog' categories (the default type) group changes in the release notes.
+# - The 'pre-exclude' category removes changes before notes and version are built.
+# - 'version-resolver' categories pick the next version without adding a section.
+#   The highest matching increment wins. With no match, the version gets a patch increment.
 categories:
   - title: '🚀 Features'
-    labels:
-      - 'feature'
-      - 'enhancement'
-      - 'feat'
+    when:
+      labels:
+        - 'feature'
+        - 'enhancement'
+        - 'feat'
   - title: '🐛 Bug Fixes'
-    labels:
-      - 'fix'
-      - 'bugfix'
-      - 'bug'
+    when:
+      labels:
+        - 'fix'
+        - 'bugfix'
+        - 'bug'
   - title: '📚 Documentation'
-    labels:
-      - 'documentation'
-      - 'docs'
+    when:
+      labels:
+        - 'documentation'
+        - 'docs'
   - title: '🧪 Tests'
-    labels:
-      - 'test'
-      - 'testing'
+    when:
+      labels:
+        - 'test'
+        - 'testing'
   - title: '⚡ Performance'
-    labels:
-      - 'performance'
-      - 'perf'
+    when:
+      labels:
+        - 'performance'
+        - 'perf'
   - title: '🔧 Maintenance'
-    labels:
-      - 'chore'
-      - 'maintenance'
+    when:
+      labels:
+        - 'chore'
+        - 'maintenance'
   - title: '📦 Dependencies'
-    labels:
-      - 'dependencies'
-      - 'deps'
+    when:
+      labels:
+        - 'dependencies'
+        - 'deps'
   - title: '🔒 Security'
-    labels:
-      - 'security'
+    when:
+      labels:
+        - 'security'
   - title: '♻️ Refactoring'
-    labels:
-      - 'refactor'
-      - 'refactoring'
+    when:
+      labels:
+        - 'refactor'
+        - 'refactoring'
+
+  - type: 'pre-exclude'
+    when:
+      labels:
+        - 'skip-release-notes'
+        - 'no-release-notes'
+        - 'duplicate'
+        - 'invalid'
+        - 'wontfix'
+
+  - type: 'version-resolver'
+    semver-increment: 'major'
+    when:
+      labels:
+        - 'major'
+        - 'breaking'
+        - 'breaking-change'
+  - type: 'version-resolver'
+    semver-increment: 'minor'
+    when:
+      labels:
+        - 'minor'
+        - 'feature'
+        - 'enhancement'
+  - type: 'version-resolver'
+    semver-increment: 'patch'
+    when:
+      labels:
+        - 'patch'
+        - 'fix'
+        - 'bugfix'
+        - 'bug'
+        - 'documentation'
+        - 'chore'
 
 change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
 change-title-escapes: '\<*_&'
-
-version-resolver:
-  major:
-    labels:
-      - 'major'
-      - 'breaking'
-      - 'breaking-change'
-  minor:
-    labels:
-      - 'minor'
-      - 'feature'
-      - 'enhancement'
-  patch:
-    labels:
-      - 'patch'
-      - 'fix'
-      - 'bugfix'
-      - 'bug'
-      - 'documentation'
-      - 'chore'
-  default: patch
 
 autolabeler:
   - label: 'documentation'
@@ -136,13 +163,6 @@ template: |
   ---
   
   **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
-
-exclude-labels:
-  - 'skip-release-notes'
-  - 'no-release-notes'
-  - 'duplicate'
-  - 'invalid'
-  - 'wontfix'
 
 replacers:
   # Remove conventional commit prefixes from titles
