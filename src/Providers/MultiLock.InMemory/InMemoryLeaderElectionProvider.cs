@@ -57,6 +57,8 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateLockTimeout(lockTimeout);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
 
         lock (@lock)
         {
@@ -99,6 +101,8 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
         ThrowIfDisposed();
         ParameterValidation.ValidateElectionGroup(electionGroup);
         ParameterValidation.ValidateParticipantId(participantId);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled(cancellationToken);
 
         lock (@lock)
         {
@@ -124,6 +128,8 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
         ParameterValidation.ValidateElectionGroup(electionGroup);
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
 
         lock (@lock)
         {
@@ -158,6 +164,8 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
     {
         ThrowIfDisposed();
         ParameterValidation.ValidateElectionGroup(electionGroup);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<LeaderInfo?>(cancellationToken);
 
         lock (@lock)
         {
@@ -183,6 +191,8 @@ public sealed class InMemoryLeaderElectionProvider : ILeaderElectionProvider
         ThrowIfDisposed();
         ParameterValidation.ValidateElectionGroup(electionGroup);
         ParameterValidation.ValidateParticipantId(participantId);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
 
         lock (@lock)
         {

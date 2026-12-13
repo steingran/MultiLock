@@ -251,4 +251,27 @@ public class RedisProviderTests
             "semaphore", "holder", 1, new Dictionary<string, string>(), TimeSpan.FromSeconds(30)));
         (await provider.HealthCheckAsync()).ShouldBeFalse();
     }
+
+    [Fact]
+    public async Task Methods_WithACanceledToken_ThrowOperationCanceledException()
+    {
+        // Arrange: the provider must check the token itself, because StackExchange.Redis takes none (issue #230).
+        // The check comes before the connection, so this test needs no Redis server.
+        await using var provider = new RedisLeaderElectionProvider(
+            Options.Create(options),
+            logger);
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+        var metadata = new Dictionary<string, string>();
+
+        // Act & Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.TryAcquireLeadershipAsync("test", "participant", metadata, TimeSpan.FromMinutes(1), canceled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.GetCurrentLeaderAsync("test", canceled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.UpdateHeartbeatAsync("test", "participant", metadata, canceled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.ReleaseLeadershipAsync("test", "participant", canceled.Token));
+    }
 }

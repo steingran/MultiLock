@@ -32,7 +32,6 @@ public sealed class RedisLeaderElectionConformanceTests(RedisBackend backend) : 
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
         ["LE-05"] = new("TryAcquireLeadershipAsync uses SET NX, which fails when the key exists, also when the caller is the leader (issue #228)."),
-        ["LE-19"] = new("The provider does not check the cancellation token (StackExchange.Redis takes none), so a canceled call runs (issue #230)."),
     };
 
     // Redis expires the leader key after LeaseDuration; the lock timeout of the call is not used.
@@ -53,11 +52,6 @@ public sealed class RedisLeaderElectionConformanceTests(RedisBackend backend) : 
 [Collection(RedisBackend.Collection)]
 public sealed class RedisSemaphoreConformanceTests(RedisBackend backend) : FencingTokenSemaphoreConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["SEM-16"] = new("The provider does not check the cancellation token (StackExchange.Redis takes none), so a canceled call runs (issue #230)."),
-    };
-
     protected override LeaseTiming Timing { get; } = LeaseTiming.FromCallerTimeout(TimeSpan.FromSeconds(2));
 
     protected override IFencingTokenSemaphoreProvider CreateProvider() =>

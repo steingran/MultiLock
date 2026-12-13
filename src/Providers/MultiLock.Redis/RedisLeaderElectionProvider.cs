@@ -71,6 +71,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateLockTimeout(lockTimeout);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -104,7 +105,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
 
             return acquired;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error acquiring leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -121,6 +122,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
         ThrowIfDisposed();
         ParameterValidation.ValidateElectionGroup(electionGroup);
         ParameterValidation.ValidateParticipantId(participantId);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -151,7 +153,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
                     participantId, electionGroup);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error releasing leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -170,6 +172,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
         ParameterValidation.ValidateElectionGroup(electionGroup);
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -214,7 +217,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
 
             return success;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error updating heartbeat for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -229,6 +232,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
     {
         ThrowIfDisposed();
         ParameterValidation.ValidateElectionGroup(electionGroup);
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -255,7 +259,7 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
                 leaderData.LastHeartbeat,
                 leaderData.Metadata);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Error getting current leader for group {ElectionGroup}", electionGroup);
             throw new LeaderElectionProviderException("Failed to get current leader", ex);
