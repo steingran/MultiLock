@@ -445,7 +445,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 | PostgreSQL, SQL Server | Nothing. The token comes from one identity column for all names. |
 | Consul | Nothing. The token is the Raft index of the write. |
 | Redis | The counter key `{prefix:name}:fencing`. |
-| Azure Blob Storage | The holders blob and the counter blob. |
+| Azure Blob Storage | Nothing. The last release deletes the holders blob. The token comes from 256 counter blobs that all names share. |
 | File System | The directory with its lock file and counter file. |
 | ZooKeeper | The parent node of the semaphore. |
 | In-Memory | One entry in memory, until the process stops. |
@@ -843,6 +843,12 @@ builder.Services.AddAzureBlobStorageLeaderElection(
     });
 ```
 
+**Semaphore blobs.** The semaphore provider keeps the holders of a semaphore in the blob `{name}.json`. When the last holder is released, the provider deletes the blob (a conditional delete on its ETag, so that a concurrent acquisition is not lost). Fencing tokens come from 256 counter blobs, `fencing-token-buckets/000` to `fencing-token-buckets/255`. The first four bytes of the SHA-256 hash of the name select the counter of a name, so the number of blobs does not grow with the number of names (for example with one lock for each order). Several names share a counter; their tokens still increase for each name. The number of counters and the hash are fixed: do not delete or change the counter blobs.
+
+- **A holder that stops without a release** (a crash) leaves its holders blob until the name is acquired and released again: only an acquisition knows the slot timeout and removes expired holders.
+- **Upgrade from an earlier version.** Earlier versions kept a counter blob `{name}.fencing-token` for each name. The first acquisition of a name after the upgrade sets the counter of the name to at least the value of that blob, issues the token, and then deletes the old blob (only if it did not change in the meantime). If the process stops between the two steps, the old blob stays and the next acquisition does the same again, so tokens never go back. The old blobs of names that are not acquired again stay in the container; you can delete them only if you do not need the tokens of those names to continue.
+- **Rolling upgrade.** Do not run earlier and later versions at the same time if you rely on fencing tokens: stop all instances with the earlier version first. The locks themselves stay correct when both versions run, but an earlier version increments only `{name}.fencing-token`, so its tokens can be lower than tokens that a later version issued for the same name (it starts at 1 again after the later version deleted that blob). An earlier version can also report a failed operation when the later version deletes a holders blob while it reads it; the service tries again.
+
 ### Consul Provider
 
 ```csharp
@@ -1167,7 +1173,7 @@ The token is `long?`. It is `null` when the provider cannot give a correct token
 | SQL Server | Yes | Identity column `FencingToken` of the holders table |
 | PostgreSQL | Yes | Identity column `fencing_token` of the semaphore table |
 | Redis | Yes | Counter key `{prefix:name}:fencing`, incremented with `INCR` in the acquire script |
-| Azure Blob Storage | Yes | Counter blob `{name}.fencing-token`, incremented with a conditional write (ETag) |
+| Azure Blob Storage | Yes | One of 256 shared counter blobs `fencing-token-buckets/000`-`255` (selected by a hash of the name), incremented with a conditional write (ETag) |
 | File System | Yes | Counter file `.fencing-token` in the directory of the semaphore |
 | Consul | Yes | Raft index of the write that acquired the holder key |
 | ZooKeeper | Yes | `czxid` (transaction ID of the create operation) of the holder node |
