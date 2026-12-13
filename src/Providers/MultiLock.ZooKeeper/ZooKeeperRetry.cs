@@ -75,14 +75,16 @@ internal sealed class ZooKeeperRetry
     /// </param>
     /// <param name="create">Creates the node at the given path and returns the path of the created node.</param>
     /// <param name="getChildren">Returns the names of the children of the given path.</param>
-    /// <param name="cancellationToken">A token to cancel the wait between retries.</param>
     /// <returns>The path of the created node.</returns>
+    /// <remarks>
+    /// This method takes no cancellation token. The server may have applied a lost create, so a
+    /// cancel between retries would leave a node that the caller does not know about.
+    /// </remarks>
     internal async Task<string> CreateSequentialAsync(
         string parentPath,
         string prefix,
         Func<string, Task<string>> create,
-        Func<string, Task<List<string>>> getChildren,
-        CancellationToken cancellationToken)
+        Func<string, Task<List<string>>> getChildren)
     {
         for (int attempt = 0; ; attempt++)
         {
@@ -102,7 +104,7 @@ internal sealed class ZooKeeperRetry
             }
             catch (KeeperException.ConnectionLossException ex) when (attempt < maxRetries)
             {
-                await WaitBeforeRetryAsync(ex, attempt, cancellationToken).ConfigureAwait(false);
+                await WaitBeforeRetryAsync(ex, attempt, CancellationToken.None).ConfigureAwait(false);
             }
         }
     }

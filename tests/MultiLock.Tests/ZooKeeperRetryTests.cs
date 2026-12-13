@@ -116,8 +116,7 @@ public class ZooKeeperRetryTests
             {
                 parent.ShouldBe(Parent);
                 return Task.FromResult(new List<string>(created) { "other-0000000003" });
-            },
-            CancellationToken.None);
+            });
 
         path.ShouldBe($"{Parent}/{Prefix}0000000007");
         creates.ShouldBe(1);
@@ -134,8 +133,7 @@ public class ZooKeeperRetryTests
             nodePath => ++creates == 1
                 ? Task.FromException<string>(new KeeperException.ConnectionLossException())
                 : Task.FromResult(nodePath + "0000000008"),
-            _ => Task.FromResult(new List<string> { "other-0000000003" }),
-            CancellationToken.None);
+            _ => Task.FromResult(new List<string> { "other-0000000003" }));
 
         path.ShouldBe($"{Parent}/{Prefix}0000000008");
         creates.ShouldBe(2);
@@ -157,8 +155,7 @@ public class ZooKeeperRetryTests
             },
             _ => ++listings == 1
                 ? Task.FromException<List<string>>(new KeeperException.ConnectionLossException())
-                : Task.FromResult(new List<string> { Prefix + "0000000009" }),
-            CancellationToken.None);
+                : Task.FromResult(new List<string> { Prefix + "0000000009" }));
 
         path.ShouldBe($"{Parent}/{Prefix}0000000009");
         creates.ShouldBe(1);
@@ -172,8 +169,7 @@ public class ZooKeeperRetryTests
             Parent,
             Prefix,
             nodePath => Task.FromResult(nodePath + "0000000001"),
-            _ => throw new InvalidOperationException("Unexpected listing"),
-            CancellationToken.None);
+            _ => throw new InvalidOperationException("Unexpected listing"));
 
         path.ShouldBe($"{Parent}/{Prefix}0000000001");
     }
@@ -191,8 +187,7 @@ public class ZooKeeperRetryTests
                 creates++;
                 return Task.FromException<string>(new KeeperException.ConnectionLossException());
             },
-            _ => Task.FromResult(new List<string>()),
-            CancellationToken.None));
+            _ => Task.FromResult(new List<string>())));
 
         creates.ShouldBe(3);
     }

@@ -157,7 +157,9 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             ChildrenResult children;
             try
             {
-                children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(semaphorePath), cancellationToken);
+                // Do not cancel from here on: the node is new, and a cancel would leave a slot that the
+                // caller does not know it holds.
+                children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(semaphorePath), CancellationToken.None);
             }
             catch (KeeperException.NoNodeException)
             {
@@ -180,15 +182,14 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             {
                 // We're over the limit or the node disappeared - release our slot
                 RemoveNode(semaphoreName, holderId);
-                // Do not cancel this cleanup: a node that stays would hold a slot until the session ends.
-                await DeleteHolderAsync(zooKeeper!, createdPath, CancellationToken.None);
+                await DeleteHolderAsync(zooKeeper!, createdPath);
                 logger.LogDebug("Semaphore {SemaphoreName} became full during acquisition (position={Position}), releasing slot",
                     semaphoreName, position);
                 return SemaphoreAcquireResult.NotAcquired;
             }
 
             // The fencing token is the transaction ID of the create operation of our node.
-            Stat? createdStat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(createdPath), cancellationToken);
+            Stat? createdStat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(createdPath), CancellationToken.None);
             if (createdStat == null)
             {
                 // The node was deleted after the position check (the session ended): the slot is not held.
@@ -237,7 +238,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
                 return;
             }
 
-            await DeleteHolderAsync(zooKeeper!, nodePath, cancellationToken);
+            await DeleteHolderAsync(zooKeeper!, nodePath);
             logger.LogInformation("Holder {HolderId} released slot in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
         }
@@ -676,10 +677,11 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
 
     // A delete that is retried after a connection loss throws NoNodeException when the lost request
     // deleted the node; DeleteHolderAsync accepts that.
-    private Task DeleteHolderAsync(ZooKeeperClient client, string path, CancellationToken cancellationToken) =>
+    // The delete is not canceled: a holder that stays would hold its slot until the session ends.
+    private Task DeleteHolderAsync(ZooKeeperClient client, string path) =>
         DeleteHolderAsync(
             path,
-            holder => retry.ExecuteAsync(() => client.deleteAsync(holder), cancellationToken),
+            holder => retry.ExecuteAsync(() => client.deleteAsync(holder), CancellationToken.None),
             parent => DeleteEmptyParentAsync(client, parent));
 
     private Task DeleteEmptyParentAsync(ZooKeeperClient client, string path) =>
@@ -844,8 +846,7 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             semaphorePath,
             prefix,
             path => zooKeeper!.createAsync(path, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL),
-            async parent => (await zooKeeper!.getChildrenAsync(parent)).Children,
-            cancellationToken);
+            async parent => (await zooKeeper!.getChildrenAsync(parent)).Children);
     }
 
     private string GetSemaphorePath(string semaphoreName)

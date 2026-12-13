@@ -140,7 +140,8 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             // ZooKeeper-assigned sequence suffix, not by the full node name: names are
             // "{participantId}-{guid}-{seq}", so a sort by name lets the participant whose ID sorts first
             // lead while another participant also leads (issue #219).
-            ChildrenResult? children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(electionPath), cancellationToken);
+            // Do not cancel from here on: the node may be new, and the caller must learn whether it leads.
+            ChildrenResult? children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(electionPath), CancellationToken.None);
             List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
 
             // Extract the node name from the created path
@@ -206,7 +207,9 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             // Delete the ephemeral node
             try
             {
-                await retry.ExecuteAsync(() => zooKeeper!.deleteAsync(nodePath), cancellationToken);
+                // Do not cancel the delete: the node is no longer tracked, so a canceled delete could
+                // not be repeated, and the node would keep the leadership until the session ends.
+                await retry.ExecuteAsync(() => zooKeeper!.deleteAsync(nodePath), CancellationToken.None);
             }
             catch (KeeperException.NoNodeException)
             {
@@ -670,8 +673,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             electionPath,
             prefix,
             path => zooKeeper!.createAsync(path, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL),
-            async parent => (await zooKeeper!.getChildrenAsync(parent)).Children,
-            cancellationToken);
+            async parent => (await zooKeeper!.getChildrenAsync(parent)).Children);
     }
 
     private string GetElectionPath(string electionGroup)
