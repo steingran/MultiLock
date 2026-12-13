@@ -447,7 +447,7 @@ A key that is released leaves no holder in the store. Some providers keep a fenc
 | Redis | The counter key `{prefix:name}:fencing`. |
 | Azure Blob Storage | The holders blob and the counter blob. |
 | File System | The directory with its lock file and counter file. |
-| ZooKeeper | The parent node of the semaphore. |
+| ZooKeeper | Nothing after the last release. A connected provider checks for empty parents on startup and every minute, including those left by expired sessions and older versions. Reserve `RootPath` for semaphores. |
 | In-Memory | One entry in memory, until the process stops. |
 
 For a large number of keys, prefer PostgreSQL, SQL Server or Consul. With the other providers, clean up old entries only if you do not use fencing tokens: without the counter, the tokens of a key start again at 1.
