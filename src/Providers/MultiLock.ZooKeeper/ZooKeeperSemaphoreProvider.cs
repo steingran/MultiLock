@@ -480,15 +480,8 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
                 lock (nodeLock)
                     paths = activeNodes.Values.SelectMany(nodes => nodes.Values).ToArray();
 
-                try
-                {
-                    foreach (string path in paths)
-                        await DeleteHolderAsync(zooKeeper, path).ConfigureAwait(false);
-                }
-                catch (KeeperException ex)
-                {
-                    logger.LogWarning(ex, "Leaving remaining ZooKeeper holders to session cleanup");
-                }
+                ZooKeeperClient client = zooKeeper;
+                await DeleteHoldersAsync(paths, path => DeleteHolderAsync(client, path), logger).ConfigureAwait(false);
             }
 
             try
@@ -631,7 +624,11 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             if (cleanupTimer == null && options.RootPath != "/" && !isDisposed)
             {
                 cleanupTimer = new PeriodicTimer(TimeSpan.FromMinutes(1), timeProvider);
-                cleanupTask = SweepEmptyParentsAsync(cleanupTimer);
+                // Run the sweep on the thread pool, not on the thread of the ZooKeeper client that
+                // completes the connect, and start it only after the first interval, so that it does
+                // not compete with the first operations of a new provider.
+                PeriodicTimer timer = cleanupTimer;
+                cleanupTask = Task.Run(() => SweepEmptyParentsAsync(timer));
             }
             logger.LogInformation("ZooKeeper connection established to {ConnectionString}", options.ConnectionString);
         }
@@ -661,30 +658,53 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         return null;
     }
 
-    private async Task DeleteHolderAsync(ZooKeeperClient client, string path)
+    private Task DeleteHolderAsync(ZooKeeperClient client, string path) =>
+        DeleteHolderAsync(path, holder => client.deleteAsync(holder), parent => DeleteEmptyParentAsync(client, parent));
+
+    private Task DeleteEmptyParentAsync(ZooKeeperClient client, string path) =>
+        DeleteEmptyParentAsync(path, parent => client.existsAsync(parent), client.deleteAsync, logger);
+
+    // Deletes the holder node and then the parent of the holder, if the parent is empty.
+    internal static async Task DeleteHolderAsync(string path, Func<string, Task> delete, Func<string, Task> deleteEmptyParent)
     {
         try
         {
-            await client.deleteAsync(path).ConfigureAwait(false);
+            await delete(path).ConfigureAwait(false);
         }
         catch (KeeperException.NoNodeException)
         {
             // The session may already have lost this holder.
         }
-        await DeleteEmptyParentAsync(client, path[..path.LastIndexOf('/')]).ConfigureAwait(false);
+        await deleteEmptyParent(path[..path.LastIndexOf('/')]).ConfigureAwait(false);
     }
 
-    private async Task DeleteEmptyParentAsync(ZooKeeperClient client, string path)
+    internal static async Task DeleteEmptyParentAsync(
+        string path, Func<string, Task<Stat?>> exists, Func<string, int, Task> delete, ILogger logger)
     {
         try
         {
-            Stat? stat = await client.existsAsync(path).ConfigureAwait(false);
-            await TryDeleteParentAsync(path, stat, client.deleteAsync).ConfigureAwait(false);
+            Stat? stat = await exists(path).ConfigureAwait(false);
+            await TryDeleteParentAsync(path, stat, delete).ConfigureAwait(false);
         }
         catch (KeeperException ex)
         {
             // A failed cleanup must not turn a successful release into a failure.
             logger.LogWarning(ex, "Could not remove empty ZooKeeper semaphore parent {Path}", path);
+        }
+    }
+
+    // Deletes the holders of this provider at dispose. The session cleanup removes the holders that remain
+    // after an error.
+    internal static async Task DeleteHoldersAsync(IEnumerable<string> paths, Func<string, Task> deleteHolder, ILogger logger)
+    {
+        try
+        {
+            foreach (string path in paths)
+                await deleteHolder(path).ConfigureAwait(false);
+        }
+        catch (KeeperException ex)
+        {
+            logger.LogWarning(ex, "Leaving remaining ZooKeeper holders to session cleanup");
         }
     }
 
@@ -705,34 +725,50 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
     }
 
     // Expiry can happen after the entire holder process has gone away. Check the dedicated
-    // semaphore root on startup and periodically, independent of this client's active nodes.
+    // semaphore root once in each interval, independent of this client's active nodes.
     private async Task SweepEmptyParentsAsync(PeriodicTimer timer)
     {
-        do
+        while (!isDisposed && await timer.WaitForNextTickAsync().ConfigureAwait(false))
         {
             ZooKeeperClient? client = zooKeeper;
-            if (client == null || !isInitialized || sessionExpired)
+            if (isDisposed || client == null || !isInitialized || sessionExpired)
                 continue;
 
-            try
+            await SweepOnceAsync(
+                options.RootPath,
+                async root => (await client.getChildrenAsync(root).ConfigureAwait(false)).Children,
+                () => isDisposed || sessionExpired || client != zooKeeper,
+                parent => DeleteEmptyParentAsync(client, parent),
+                logger).ConfigureAwait(false);
+        }
+    }
+
+    // One pass of the sweep: removes the empty parents directly under the root. A failure is logged and
+    // the next pass tries again.
+    internal static async Task SweepOnceAsync(
+        string rootPath,
+        Func<string, Task<List<string>>> getChildren,
+        Func<bool> shouldStop,
+        Func<string, Task> deleteEmptyParent,
+        ILogger logger)
+    {
+        try
+        {
+            foreach (string name in await getChildren(rootPath).ConfigureAwait(false))
             {
-                ChildrenResult result = await client.getChildrenAsync(options.RootPath).ConfigureAwait(false);
-                foreach (string name in result.Children)
-                {
-                    if (isDisposed || sessionExpired || client != zooKeeper)
-                        break;
-                    await DeleteEmptyParentAsync(client, GetSemaphorePath(name)).ConfigureAwait(false);
-                }
+                if (shouldStop())
+                    break;
+                await deleteEmptyParent($"{rootPath}/{name}").ConfigureAwait(false);
             }
-            catch (KeeperException.NoNodeException)
-            {
-                // The root may be provisioned separately.
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Could not scan ZooKeeper semaphore root {RootPath}", options.RootPath);
-            }
-        } while (!isDisposed && await timer.WaitForNextTickAsync().ConfigureAwait(false));
+        }
+        catch (KeeperException.NoNodeException)
+        {
+            // The root may be provisioned separately.
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not scan ZooKeeper semaphore root {RootPath}", rootPath);
+        }
     }
 
     private async Task EnsurePathExistsAsync(string path)
