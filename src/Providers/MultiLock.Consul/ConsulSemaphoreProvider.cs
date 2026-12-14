@@ -1,4 +1,5 @@
-﻿using System.Text;
+﻿using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using Consul;
 using Microsoft.Extensions.DependencyInjection;
@@ -53,6 +54,8 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     // The fencing token of each session in activeSessions, by session ID. Guarded by sessionLock.
     private readonly Dictionary<string, long> sessionFencingTokens = new();
     private readonly object sessionLock = new();
+    // One gate per semaphore and holder. It serializes the acquires of a holder within this provider.
+    private readonly ConcurrentDictionary<(string SemaphoreName, string HolderId), SemaphoreSlim> holderGates = new();
     private volatile bool isDisposed;
 
     /// <summary>
@@ -133,6 +136,27 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateSlotTimeout(slotTimeout);
 
+        // Acquires of one holder in one semaphore run one at a time in this provider, so that an acquire
+        // that completes late cannot register its session over the session of a newer acquire.
+        SemaphoreSlim gate = await EnterHolderGateAsync(semaphoreName, holderId, cancellationToken);
+        try
+        {
+            return await TryAcquireUnderGateAsync(semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<SemaphoreAcquireResult> TryAcquireUnderGateAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken)
+    {
         try
         {
             // Check if we already have a session for this holder
@@ -173,7 +197,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 {
                     await consulClient.Session.Destroy(existingSessionId, cancellationToken);
                 }
-                catch (Exception destroyEx)
+                catch (Exception destroyEx) when (destroyEx is not OperationCanceledException)
                 {
                     logger.LogDebug(destroyEx,
                         "Failed to destroy stale session {SessionId} for holder {HolderId} before re-acquire",
@@ -544,6 +568,23 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     public void Dispose()
     {
         DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Waits for the gate of a holder in a semaphore. Checks again that the provider is not disposed once the
+    /// gate is held, because disposal may have started while the caller waited.
+    /// </summary>
+    private async Task<SemaphoreSlim> EnterHolderGateAsync(string semaphoreName, string holderId, CancellationToken cancellationToken)
+    {
+        SemaphoreSlim gate = holderGates.GetOrAdd((semaphoreName, holderId), _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        if (isDisposed)
+        {
+            gate.Release();
+            throw new ObjectDisposedException(nameof(ConsulSemaphoreProvider));
+        }
+
+        return gate;
     }
 
     private void ThrowIfDisposed()

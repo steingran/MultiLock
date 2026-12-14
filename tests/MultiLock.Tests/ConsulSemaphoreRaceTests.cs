@@ -185,8 +185,106 @@ public sealed class ConsulSemaphoreRaceTests
         // Act
         bool heartbeat = await provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata);
 
+        // Assert: the rejected write is followed by a strongly consistent read of the key.
+        heartbeat.ShouldBeFalse();
+        consul.Requests.ShouldContain($"GET /v1/kv/{OwnKey} consistent");
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_WhenTheKeyIsDeletedBeforeTheWrite_ShouldReportTheSlotAsLost()
+    {
+        // Arrange: we hold a slot. Between the read and the write of the heartbeat, our key is deleted.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        consul.OnNextCas = consul.DeleteOwnKey;
+
+        // Act
+        bool heartbeat = await provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata);
+
         // Assert
         heartbeat.ShouldBeFalse();
+        consul.Requests.ShouldContain($"GET /v1/kv/{OwnKey} consistent");
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_WhenCanceledDuringTheReadAfterARejectedWrite_ShouldThrow()
+    {
+        // Arrange: we hold a slot. The write of the heartbeat is rejected, and the read after it does not answer.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        consul.OnNextCas = () =>
+        {
+            consul.ReplaceOwnKey("session-1");
+            consul.BlockNextOwnKeyGet();
+        };
+        using var cancellation = new CancellationTokenSource();
+        Task<bool> heartbeat = provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata, cancellation.Token);
+        await consul.OwnKeyGetBlocked.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act
+        await cancellation.CancelAsync();
+
+        // Assert
+        await Should.ThrowAsync<OperationCanceledException>(() => heartbeat);
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_ThatFindsANewerSessionOfTheHolder_ShouldNotForgetIt()
+    {
+        // Arrange: we hold a slot with session-1, and our key is deleted out of band. A heartbeat starts and its
+        // read of the key waits.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        consul.DeleteOwnKey();
+        consul.BlockNextOwnKeyGet();
+        Task<bool> lateHeartbeat = provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata);
+        await consul.OwnKeyGetBlocked.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Meanwhile an acquire finds the slot lost, drops session-1 and acquires again with session-2.
+        SemaphoreAcquireResult reacquired = await provider.TryAcquireWithFencingTokenAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
+        reacquired.Acquired.ShouldBeTrue();
+        consul.Requests.ShouldContain($"PUT /v1/kv/{OwnKey}?acquire=session-2");
+
+        // Act: the late heartbeat reads the key of session-2.
+        consul.ReleaseOwnKeyGet();
+        bool late = await lateHeartbeat;
+
+        // Assert: the late heartbeat reports session-1 lost, but the provider still tracks session-2 and its token.
+        late.ShouldBeFalse();
+        (await provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata)).ShouldBeTrue();
+        (await provider.TryAcquireWithFencingTokenAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1)))
+            .ShouldBe(reacquired);
+        await provider.ReleaseAsync(Semaphore, "holder-1");
+        consul.Requests.ShouldContain("PUT /v1/session/destroy/session-2");
+    }
+
+    [Fact]
+    public async Task TryAcquire_WhenTwoAcquiresOfTheSameHolderOverlap_ShouldRunThemOneAfterTheOther()
+    {
+        // Arrange: the first acquire waits in its listing after the write.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10, blockRankingListing: true);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        Task<SemaphoreAcquireResult> first = provider.TryAcquireWithFencingTokenAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
+        await consul.RankingListingStarted.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act: a second acquire of the same holder starts while the first one waits.
+        Task<SemaphoreAcquireResult> second = provider.TryAcquireWithFencingTokenAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
+        await Task.Delay(TimeSpan.FromMilliseconds(300));
+        int sessionsWhileTheFirstWaits = consul.SessionsCreated;
+        consul.ReleaseRankingListing();
+
+        // Assert: the second acquire waited for the first, then renewed its slot with the same session and token.
+        sessionsWhileTheFirstWaits.ShouldBe(1);
+        SemaphoreAcquireResult firstResult = await first;
+        firstResult.Acquired.ShouldBeTrue();
+        (await second).ShouldBe(firstResult);
+        consul.SessionsCreated.ShouldBe(1);
     }
 
     [Fact]
@@ -284,7 +382,10 @@ public sealed class ConsulSemaphoreRaceTests
         private readonly bool blockRankingListing;
         private readonly TaskCompletionSource rankingListingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource releaseBlockedListing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource ownKeyGetBlocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource releaseOwnKeyGet = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly ConcurrentBag<Task> responses = [];
+        private int blockNextOwnKeyGet;
         private readonly object keyLock = new();
         private readonly Task serveTask;
         private int sessionsCreated;
@@ -322,6 +423,26 @@ public sealed class ConsulSemaphoreRaceTests
 
         public Task RankingListingStarted => rankingListingStarted.Task;
 
+        /// <summary>Completes when a blocked read of our key has arrived; see <see cref="BlockNextOwnKeyGet"/>.</summary>
+        public Task OwnKeyGetBlocked => ownKeyGetBlocked.Task;
+
+        /// <summary>The next read of our key waits until <see cref="ReleaseOwnKeyGet"/> or the end of the test.</summary>
+        public void BlockNextOwnKeyGet() => Interlocked.Exchange(ref blockNextOwnKeyGet, 1);
+
+        public void ReleaseOwnKeyGet() => releaseOwnKeyGet.TrySetResult();
+
+        public void ReleaseRankingListing() => releaseBlockedListing.TrySetResult();
+
+        /// <summary>Deletes our key, as if it was deleted out of band.</summary>
+        public void DeleteOwnKey()
+        {
+            lock (keyLock)
+                ownKeyOwner = null;
+        }
+
+        public int SessionsCreated => Volatile.Read(ref sessionsCreated);
+
+
         /// <summary>Writes our key again, locked by the given session, which changes its ModifyIndex.</summary>
         public void ReplaceOwnKey(string session)
         {
@@ -345,6 +466,7 @@ public sealed class ConsulSemaphoreRaceTests
         public async ValueTask DisposeAsync()
         {
             releaseBlockedListing.TrySetResult();
+            releaseOwnKeyGet.TrySetResult();
             listener.Stop();
             listener.Close();
             await serveTask;
@@ -404,6 +526,12 @@ public sealed class ConsulSemaphoreRaceTests
                 : consistent ? $"{request.HttpMethod} {path} consistent"
                 : $"{request.HttpMethod} {path}");
 
+            if (path == $"/v1/kv/{OwnKey}" && request.HttpMethod == "GET" && Interlocked.Exchange(ref blockNextOwnKeyGet, 0) == 1)
+            {
+                ownKeyGetBlocked.TrySetResult();
+                await releaseOwnKeyGet.Task;
+            }
+
             int status = 200;
             string body;
             string? ownEntry;
@@ -432,9 +560,14 @@ public sealed class ConsulSemaphoreRaceTests
             {
                 lock (keyLock)
                 {
-                    bool acquired = acquire == "session-1" && ownKeyOwner is null or "session-1";
+                    bool acquired = ownKeyOwner == null || ownKeyOwner == acquire;
                     if (acquired)
-                        ownKeyOwner = ownerAfterAcquire;
+                    {
+                        // A later session writes the key again, at a new index.
+                        if (acquire != "session-1")
+                            ownModifyIndex += 100;
+                        ownKeyOwner = acquire == "session-1" ? ownerAfterAcquire : acquire;
+                    }
                     body = acquired ? "true" : "false";
                 }
             }
