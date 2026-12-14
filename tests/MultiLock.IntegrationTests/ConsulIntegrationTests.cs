@@ -130,7 +130,8 @@ public class ConsulIntegrationTests : IAsyncLifetime
     [Fact]
     public async Task HeartbeatAndRelease_WithACanceledToken_ThrowOperationCanceledException()
     {
-        // Arrange: hold leadership, so the heartbeat and the release get as far as the call to Consul.
+        // Arrange: hold leadership. The canceled token stops each call while it waits for the group's gate,
+        // before it reaches Consul; ConsulProviderTests covers a cancellation while a call to Consul is in flight.
         if (!await IsConsulAvailableAsync())
             Assert.Fail("Consul is not available");
 
