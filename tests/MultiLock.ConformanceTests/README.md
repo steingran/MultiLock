@@ -34,6 +34,14 @@ MULTILOCK_CONFORMANCE_LOG_LEVEL=Debug dotnet test tests/MultiLock.ConformanceTes
 The containers of different backends start and run in parallel. The tests of one backend run one
 after the other and share its container; each test uses its own election group or semaphore names.
 
+Each container must start in time, including the image pull. If it does not, the tests of that
+backend fail with a `TimeoutException` that names the image. The limit is 150 seconds in CI (when the
+environment variable `CI` is set), which keeps it below the `--blame-hang-timeout` of the conformance
+job (180 seconds). Elsewhere the limit is 10 minutes. To use another limit, set
+`MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS`. In CI, the step "Pull conformance images" of
+`.github/workflows/build-and-test.yml` pulls the images before the tests, so the limit there only has to
+cover the start of the containers.
+
 ## How the suite models processes
 
 Each provider instance stands for one process. A rule that needs "another process" creates another
@@ -142,7 +150,10 @@ reasons, change the rule for every provider instead.
 1. Create `Providers/<Name>/<Name>ConformanceTests.cs`.
 2. If the provider needs a backend, write a fixture that starts it with Testcontainers, and a
    collection definition, as in `Providers/Redis/RedisConformanceTests.cs`. Use a Testcontainers
-   module if one exists, or a generic `ContainerBuilder` (see ZooKeeper).
+   module if one exists, or a generic `ContainerBuilder` (see ZooKeeper). Start the container with
+   `StartWithTimeoutAsync()`, not `StartAsync()`: if the container does not start in time, the
+   fixture fails with a message that names the image, instead of hanging the test run. Add the image
+   to the step "Pull conformance images" of `.github/workflows/build-and-test.yml`.
 3. Add two sealed classes: one that derives from `LeaderElectionConformanceTests` and one that derives
    from `FencingTokenSemaphoreConformanceTests` (or `SemaphoreConformanceTests`). Implement
    `CreateProvider` and `Timing`, and pass the logger from `TestLogging.For<T>()`.

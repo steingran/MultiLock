@@ -26,7 +26,7 @@ public sealed class ConsulBackend : IAsyncLifetime
 
     public string Address => container.GetBaseAddress();
 
-    public Task InitializeAsync() => container.StartAsync();
+    public Task InitializeAsync() => container.StartWithTimeoutAsync();
 
     public Task DisposeAsync() => container.DisposeAsync().AsTask();
 }

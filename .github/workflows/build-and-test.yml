@@ -120,6 +120,37 @@ jobs:
     - name: Build conformance tests
       run: dotnet build tests/MultiLock.ConformanceTests --configuration Release --framework ${{ matrix.framework }}
 
+    # Pull the images before the tests, so that a slow or failed pull fails this step with a clear
+    # error, instead of using up the start limit of a fixture (150 s in CI) and the
+    # --blame-hang-timeout of the test run. Keep this list in step with the images of the fixtures in
+    # tests/MultiLock.ConformanceTests/Providers. Each pull gets two attempts of at most 5 minutes.
+    - name: Pull conformance images
+      run: |
+        pull() {
+          for attempt in 1 2; do
+            if timeout 300 docker pull --quiet "$1"; then return 0; fi
+            echo "::warning::Attempt $attempt to pull $1 failed."
+          done
+          echo "::error::Could not pull $1."
+          return 1
+        }
+        images=(
+          mcr.microsoft.com/mssql/server:2022-latest
+          postgres:16-alpine
+          redis:7-alpine
+          zookeeper:3.9
+          hashicorp/consul:1.20
+          mcr.microsoft.com/azure-storage/azurite:latest
+          # The cleanup container that Testcontainers 4.17 starts with the first container.
+          testcontainers/ryuk:0.14.0
+        )
+        pids=()
+        for image in "${images[@]}"; do pull "$image" & pids+=($!); done
+        status=0
+        for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+        exit $status
+      timeout-minutes: 12
+
     # Testcontainers starts one container per backend; no docker compose needed.
     - name: Run conformance tests
       run: dotnet test tests/MultiLock.ConformanceTests --configuration Release --framework ${{ matrix.framework }} --no-build --verbosity normal --blame-hang-timeout 180s --logger "trx;LogFilePrefix=conformance"

@@ -31,7 +31,7 @@ public sealed class ZooKeeperBackend : IAsyncLifetime
 
     public string ConnectionString => $"{container.Hostname}:{container.GetMappedPublicPort(clientPort)}";
 
-    public Task InitializeAsync() => container.StartAsync();
+    public Task InitializeAsync() => container.StartWithTimeoutAsync();
 
     public Task DisposeAsync() => container.DisposeAsync().AsTask();
 }
