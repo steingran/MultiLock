@@ -42,11 +42,6 @@ public sealed class ZooKeeperCollection : ICollectionFixture<ZooKeeperBackend>;
 [Collection(ZooKeeperBackend.Collection)]
 public sealed class ZooKeeperLeaderElectionConformanceTests(ZooKeeperBackend backend) : LeaderElectionConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["LE-06"] = new("A second TryAcquireLeadershipAsync by the leader reuses its election node, so LeadershipAcquiredAt keeps the time the node was created (issue #220)."),
-    };
-
     protected override LeaseTiming Timing { get; } = new(ZooKeeperBackend.SessionTimeout, ZooKeeperBackend.SessionTimeout);
 
     protected override ILeaderElectionProvider CreateProvider() =>

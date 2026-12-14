@@ -110,6 +110,69 @@ internal sealed class ZooKeeperRetry
     }
 
     /// <summary>
+    /// Reads the data of a node, changes it, and writes it back with a version check. After a
+    /// connection loss or a version conflict, the read and the write run again together.
+    /// </summary>
+    /// <param name="read">Reads the data of the node and returns it with the version of the node.</param>
+    /// <param name="update">
+    /// Returns the new data for the data that <paramref name="read"/> returned, or <see langword="null"/>
+    /// to leave the node as it is.
+    /// </param>
+    /// <param name="write">Writes the given data to the node if the node has the given version.</param>
+    /// <param name="cancellationToken">Cancels the wait before a retry after a connection loss.</param>
+    /// <returns>
+    /// <see cref="ZooKeeperDataUpdate.Updated"/> when the new data was written,
+    /// <see cref="ZooKeeperDataUpdate.Skipped"/> when <paramref name="update"/> returned <see langword="null"/>, and
+    /// <see cref="ZooKeeperDataUpdate.NoNode"/> when the node does not exist.
+    /// </returns>
+    /// <remarks>
+    /// A write that is lost in a connection loss may have been applied, and another write may change the
+    /// node between the read and the write. In both cases the version of the node changed, so a retry
+    /// of only the write would fail. The read and the write therefore run again together. A version
+    /// conflict is repeated at most <see cref="MaxVersionConflicts"/> times, and the last
+    /// <see cref="KeeperException.BadVersionException"/> is then thrown.
+    /// </remarks>
+    internal Task<ZooKeeperDataUpdate> UpdateDataAsync(
+        Func<Task<(byte[] Data, int Version)>> read,
+        Func<byte[], byte[]?> update,
+        Func<byte[], int, Task> write,
+        CancellationToken cancellationToken)
+    {
+        // Count the conflicts over all connection-loss retries, so that the limit is for the whole update.
+        int conflicts = 0;
+        return ExecuteAsync(async () =>
+        {
+            for (; ; conflicts++)
+            {
+                try
+                {
+                    (byte[] data, int version) = await read().ConfigureAwait(false);
+                    byte[]? newData = update(data);
+                    if (newData == null)
+                        return ZooKeeperDataUpdate.Skipped;
+
+                    await write(newData, version).ConfigureAwait(false);
+                    return ZooKeeperDataUpdate.Updated;
+                }
+                catch (KeeperException.NoNodeException)
+                {
+                    return ZooKeeperDataUpdate.NoNode;
+                }
+                catch (KeeperException.BadVersionException ex) when (conflicts < MaxVersionConflicts)
+                {
+                    logger.LogDebug(ex, "ZooKeeper node changed between the read and the write. Reading it again (conflict {Conflict} of {MaxConflicts})",
+                        conflicts + 1, MaxVersionConflicts);
+                }
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>
+    /// How many version conflicts <see cref="UpdateDataAsync"/> handles before it gives up.
+    /// </summary>
+    internal const int MaxVersionConflicts = 5;
+
+    /// <summary>
     /// Gets the delay before retry number <paramref name="attempt"/> + 1: the retry delay, doubled
     /// for each earlier retry, and at most 30 seconds (or the retry delay, if that is longer).
     /// </summary>
@@ -129,4 +192,19 @@ internal sealed class ZooKeeperRetry
         // and not the injected TimeProvider.
         return Task.Delay(delay, cancellationToken);
     }
+}
+
+/// <summary>
+/// The result of <see cref="ZooKeeperRetry.UpdateDataAsync"/>.
+/// </summary>
+internal enum ZooKeeperDataUpdate
+{
+    /// <summary>The new data was written.</summary>
+    Updated,
+
+    /// <summary>The update returned no data, so the node was not changed.</summary>
+    Skipped,
+
+    /// <summary>The node does not exist.</summary>
+    NoNode,
 }

@@ -89,6 +89,9 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateLockTimeout(lockTimeout);
         await EnsureInitializedAsync(cancellationToken);
+        // EnsureInitializedAsync does not look at the token when the provider is connected. Stop a canceled
+        // call here, before it creates a node or changes the data of a node.
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
@@ -97,6 +100,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
 
             string createdPath;
             string? existingPath;
+            bool reusedNode = false;
 
             // Check if we already have a node for this election group
             lock (nodeLock)
@@ -111,6 +115,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 if (stat != null)
                 {
                     createdPath = existingPath;
+                    reusedNode = true;
                 }
                 else
                 {
@@ -141,12 +146,51 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             // "{participantId}-{guid}-{seq}", so a sort by name lets the participant whose ID sorts first
             // lead while another participant also leads (issue #219).
             // Do not cancel from here on: the node may be new, and the caller must learn whether it leads.
-            ChildrenResult? children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(electionPath), CancellationToken.None);
-            List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
+            (bool isLeader, bool nodeExists, string createdNodeName, string? leaderNodeName) = await GetElectionPositionAsync(electionPath, createdPath);
+            bool nodeLost = reusedNode && !nodeExists;
 
-            // Extract the node name from the created path
-            string createdNodeName = createdPath.Substring(createdPath.LastIndexOf('/') + 1);
-            bool isLeader = sortedChildren.Count > 0 && createdNodeName == sortedChildren[0];
+            if (isLeader && reusedNode)
+            {
+                // The node existed before this call, so its data holds the time of an earlier acquire, or the
+                // time the node was created while another node led. This acquire starts the term now
+                // (conformance rule LE-06, issue #220): write the time of this acquire and the new metadata.
+                ZooKeeperDataUpdate renewal = await UpdateElectionNodeAsync(createdPath, participantId, metadata, renewTerm: true, CancellationToken.None);
+                if (renewal == ZooKeeperDataUpdate.NoNode)
+                {
+                    nodeLost = true;
+                }
+                else if (renewal == ZooKeeperDataUpdate.Skipped)
+                {
+                    // The tracked node belongs to another participant ID of this provider instance, so this
+                    // participant does not lead. Do not change the data of the other participant.
+                    logger.LogWarning("Election node {NodePath} in group {ElectionGroup} belongs to another participant of this provider, not to participant {ParticipantId}",
+                        createdPath, electionGroup, participantId);
+                    isLeader = false;
+                }
+            }
+
+            if (nodeLost)
+            {
+                // The node was deleted after the check above. Acquire with a new node, as when the node is
+                // gone at the start.
+                logger.LogDebug("Election node {NodePath} was deleted during the acquire. Creating a new node for participant {ParticipantId} in group {ElectionGroup}",
+                    createdPath, participantId, electionGroup);
+                lock (nodeLock)
+                {
+                    if (activeNodes.TryGetValue(electionGroup, out string? trackedPath) && trackedPath == createdPath)
+                    {
+                        activeNodes.Remove(electionGroup);
+                    }
+                }
+
+                createdPath = await CreateElectionNodeAsync(electionPath, participantId, metadata, CancellationToken.None);
+                lock (nodeLock)
+                {
+                    activeNodes[electionGroup] = createdPath;
+                }
+
+                (isLeader, _, createdNodeName, leaderNodeName) = await GetElectionPositionAsync(electionPath, createdPath);
+            }
 
             if (isLeader)
             {
@@ -159,7 +203,7 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             {
                 // Not the leader, but keep the node for potential future leadership
                 logger.LogDebug("Failed to acquire leadership for participant {ParticipantId} in group {ElectionGroup}. Node: {NodeName}, Leader: {LeaderNode}",
-                    participantId, electionGroup, createdNodeName, sortedChildren.FirstOrDefault());
+                    participantId, electionGroup, createdNodeName, leaderNodeName);
 
                 return false;
             }
@@ -264,36 +308,12 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
                 }
             }
 
-            // Get current data and update heartbeat. Retry the read and the write together: when the
-            // connection is lost after the write, the write may have been applied, so a retry of only
-            // the write would fail on the version.
-            bool updated = await retry.ExecuteAsync(async () =>
-            {
-                Stat? stat = await zooKeeper!.existsAsync(nodePath);
-                if (stat == null)
-                {
-                    return false;
-                }
+            // Get current data and update heartbeat. The read and the write run again together after a
+            // connection loss (the lost write may have been applied, so a retry of only the write would
+            // fail on the version) and after a version conflict with an acquire by this participant.
+            ZooKeeperDataUpdate update = await UpdateElectionNodeAsync(nodePath, participantId, metadata, renewTerm: false, cancellationToken);
 
-                DataResult? result = await zooKeeper.getDataAsync(nodePath);
-                ZooKeeperLeaderData? existingData = JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(result.Data));
-
-                if (existingData?.LeaderId != participantId)
-                {
-                    return false;
-                }
-
-                existingData.LastHeartbeat = timeProvider.GetUtcNow();
-                existingData.Metadata = new Dictionary<string, string>(metadata);
-
-                string json = JsonSerializer.Serialize(existingData);
-                byte[] data = Encoding.UTF8.GetBytes(json);
-
-                await zooKeeper.setDataAsync(nodePath, data, result.Stat.getVersion());
-                return true;
-            }, cancellationToken);
-
-            if (!updated)
+            if (update != ZooKeeperDataUpdate.Updated)
             {
                 return false;
             }
@@ -674,6 +694,59 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
             prefix,
             path => zooKeeper!.createAsync(path, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL),
             async parent => (await zooKeeper!.getChildrenAsync(parent)).Children);
+    }
+
+    // Checks whether the node at nodePath has the lowest sequence number in the election, and whether the node
+    // still exists. Returns also the name of the node and the name of the leader node.
+    private async Task<(bool IsLowest, bool Exists, string NodeName, string? LeaderNodeName)> GetElectionPositionAsync(
+        string electionPath,
+        string nodePath)
+    {
+        ChildrenResult children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(electionPath), CancellationToken.None);
+        List<string> sortedChildren = ZooKeeperSequentialNode.OrderByCreation(children.Children);
+
+        string nodeName = nodePath.Substring(nodePath.LastIndexOf('/') + 1);
+        string? leaderNodeName = sortedChildren.FirstOrDefault();
+        return (leaderNodeName == nodeName, sortedChildren.Contains(nodeName), nodeName, leaderNodeName);
+    }
+
+    // Writes the current time and the metadata to the participant's own election node: LastHeartbeat gets the
+    // current time, and the metadata is replaced. When renewTerm is true (an acquire), LeadershipAcquiredAt also
+    // gets the current time. The write has a version check, and only changes a node whose data names this
+    // participant.
+    private Task<ZooKeeperDataUpdate> UpdateElectionNodeAsync(
+        string nodePath,
+        string participantId,
+        IReadOnlyDictionary<string, string> metadata,
+        bool renewTerm,
+        CancellationToken cancellationToken)
+    {
+        return retry.UpdateDataAsync(
+            async () =>
+            {
+                DataResult result = await zooKeeper!.getDataAsync(nodePath);
+                return (result.Data, result.Stat.getVersion());
+            },
+            data =>
+            {
+                ZooKeeperLeaderData? leaderData = JsonSerializer.Deserialize<ZooKeeperLeaderData>(Encoding.UTF8.GetString(data));
+                if (leaderData?.LeaderId != participantId)
+                {
+                    return null;
+                }
+
+                DateTimeOffset now = timeProvider.GetUtcNow();
+                if (renewTerm)
+                {
+                    leaderData.LeadershipAcquiredAt = now;
+                }
+
+                leaderData.LastHeartbeat = now;
+                leaderData.Metadata = new Dictionary<string, string>(metadata);
+                return Encoding.UTF8.GetBytes(JsonSerializer.Serialize(leaderData));
+            },
+            (data, version) => zooKeeper!.setDataAsync(nodePath, data, version),
+            cancellationToken);
     }
 
     private string GetElectionPath(string electionGroup)
