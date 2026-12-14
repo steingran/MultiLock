@@ -156,10 +156,25 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
                 }
             }
 
-            BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
-            BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient(leaseId);
+            try
+            {
+                BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
+                BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient(leaseId);
 
-            await leaseClient.ReleaseAsync(cancellationToken: cancellationToken);
+                await ClearLeaderDataAsync(blobClient, leaseId, electionGroup, participantId, cancellationToken);
+                await leaseClient.ReleaseAsync(cancellationToken: cancellationToken);
+            }
+            catch (Exception ex) when (ex is not RequestFailedException { Status: 409 })
+            {
+                // The release was canceled or failed, so the lease can still be held. Keep its ID,
+                // so that a later release can try again instead of leaving the lease until it expires.
+                lock (leaseLock)
+                {
+                    activeLeases.TryAdd(electionGroup, leaseId);
+                }
+
+                throw;
+            }
 
             logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -190,10 +205,10 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
 
+        string? leaseId = null;
         try
         {
             await EnsureInitializedAsync(cancellationToken);
-            string? leaseId;
             lock (leaseLock)
             {
                 if (!activeLeases.TryGetValue(electionGroup, out leaseId))
@@ -234,10 +249,12 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         }
         catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 412)
         {
-            // Lease expired or lost
+            // Lease expired or lost. Remove the lease ID only if it is still the one that this
+            // heartbeat used, so that a newer lease of the group is not forgotten.
             lock (leaseLock)
             {
-                activeLeases.Remove(electionGroup);
+                if (leaseId != null && activeLeases.TryGetValue(electionGroup, out string? currentLeaseId) && currentLeaseId == leaseId)
+                    activeLeases.Remove(electionGroup);
             }
             return false;
         }
@@ -265,10 +282,21 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             if (!await blobClient.ExistsAsync(cancellationToken))
                 return null;
 
+            // One download returns both the content and the lease state, so the two always match.
             Response<BlobDownloadResult>? response = await blobClient.DownloadContentAsync(cancellationToken: cancellationToken);
+
+            // The content stays in the blob after the lease is released or expires, so the
+            // content alone does not tell if there is a leader. Only a held lease does.
+            // A release clears the content, but an expiry does not: a participant that has just
+            // acquired the lease after an expiry is shown with the old content until it writes its own.
+            if (!IsLeaseHeld(response.Value.Details.LeaseState))
+                return null;
+
             LeaderData? leaderData = JsonSerializer.Deserialize<LeaderData>(response.Value.Content.ToString());
 
-            if (leaderData == null)
+            // A held lease with no leader in the content: the new leader has acquired the
+            // lease but has not written its data yet, or the blob is the empty placeholder.
+            if (leaderData == null || string.IsNullOrEmpty(leaderData.LeaderId))
                 return null;
 
             return new LeaderInfo(
@@ -358,6 +386,47 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         finally
         {
             initializationLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Returns whether a blob lease in the given state is still held by a participant.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="LeaseState.Leased"/> and <see cref="LeaseState.Breaking"/> count as held. A lease that is
+    /// breaking stays locked until its break period ends: no other participant can acquire it, and the
+    /// holder can still write with it. <see cref="LeaseState.Available"/>, <see cref="LeaseState.Expired"/>
+    /// and <see cref="LeaseState.Broken"/> mean that nobody holds the lease, so there is no leader.
+    /// </remarks>
+    private static bool IsLeaseHeld(LeaseState? leaseState) =>
+        leaseState == LeaseState.Leased || leaseState == LeaseState.Breaking;
+
+    /// <summary>
+    /// Replaces the leader data in the blob with empty content before the lease is released, so that
+    /// the blob no longer names the old leader. This is best effort: a failure is logged and the lease
+    /// is still released.
+    /// </summary>
+    private async Task ClearLeaderDataAsync(
+        BlobClient blobClient,
+        string leaseId,
+        string electionGroup,
+        string participantId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var conditions = new BlobRequestConditions { LeaseId = leaseId };
+            await blobClient.UploadAsync(
+                new BinaryData("{}"u8.ToArray()),
+                new BlobUploadOptions { Conditions = conditions },
+                cancellationToken);
+        }
+        catch (RequestFailedException ex)
+        {
+            // The lease is lost or the write failed. The lease state still tells readers that
+            // there is no leader once the lease is gone, so go on and release.
+            logger.LogDebug("Could not clear the leader data for participant {ParticipantId} in group {ElectionGroup}: {Error}",
+                participantId, electionGroup, ex.Message);
         }
     }
 
