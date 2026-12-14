@@ -38,7 +38,9 @@ Each container must start in time, including the image pull. If it does not, the
 backend fail with a `TimeoutException` that names the image. The limit is 150 seconds in CI (when the
 environment variable `CI` is set), which keeps it below the `--blame-hang-timeout` of the conformance
 job (180 seconds). Elsewhere the limit is 10 minutes. To use another limit, set
-`MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS`.
+`MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS`. In CI, the step "Pull conformance images" of
+`.github/workflows/build-and-test.yml` pulls the images before the tests, so the limit there only has to
+cover the start of the containers.
 
 ## How the suite models processes
 
@@ -150,7 +152,8 @@ reasons, change the rule for every provider instead.
    collection definition, as in `Providers/Redis/RedisConformanceTests.cs`. Use a Testcontainers
    module if one exists, or a generic `ContainerBuilder` (see ZooKeeper). Start the container with
    `StartWithTimeoutAsync()`, not `StartAsync()`: if the container does not start in time, the
-   fixture fails with a message that names the image, instead of hanging the test run.
+   fixture fails with a message that names the image, instead of hanging the test run. Add the image
+   to the step "Pull conformance images" of `.github/workflows/build-and-test.yml`.
 3. Add two sealed classes: one that derives from `LeaderElectionConformanceTests` and one that derives
    from `FencingTokenSemaphoreConformanceTests` (or `SemaphoreConformanceTests`). Implement
    `CreateProvider` and `Timing`, and pass the logger from `TestLogging.For<T>()`.

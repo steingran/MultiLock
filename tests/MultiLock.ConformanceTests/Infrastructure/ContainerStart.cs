@@ -24,8 +24,8 @@ internal static class ContainerStart
     /// <summary>
     /// The limit in CI. The conformance job in <c>.github/workflows/build-and-test.yml</c> runs with
     /// <c>--blame-hang-timeout 180s</c>, and a fixture start sends no test events, so this limit
-    /// must stay below 180 seconds. It must also allow a cold pull of the SQL Server image, the
-    /// largest image, on a GitHub runner.
+    /// must stay below 180 seconds. The job pulls the images in an earlier step, so this limit
+    /// normally covers only the start of the container; if an image is missing, it also covers the pull.
     /// </summary>
     private static TimeSpan CiTimeout => TimeSpan.FromSeconds(150);
 
