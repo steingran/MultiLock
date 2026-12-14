@@ -721,9 +721,11 @@ public sealed class ConsulSemaphoreRaceTests
                 await context.Response.OutputStream.WriteAsync(bytes);
                 context.Response.Close();
             }
-            catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or IOException)
+            catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or IOException or InvalidOperationException)
             {
-                // The client stopped waiting (a canceled request), or the fake was stopped.
+                // The client stopped waiting (a canceled request), or the fake was stopped. When the fake
+                // is stopped while a canceled request waits, the listener can close the response first,
+                // and on Linux a write to it then throws InvalidOperationException.
             }
         }
     }

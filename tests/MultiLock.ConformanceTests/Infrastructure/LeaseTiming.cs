@@ -25,6 +25,15 @@ public sealed record LeaseTiming(TimeSpan Timeout, TimeSpan ExpiryWindow)
     public static readonly TimeSpan Grace = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// The timeout that the rules about concurrent acquires pass, in place of <see cref="Timeout"/>.
+    /// These rules do not test expiry. On a slow machine a race can take longer than a short
+    /// timeout, and then a late contender correctly takes over a lease that has expired, which the
+    /// rule would count as a second winner. Providers that ignore the caller's timeout are not
+    /// affected.
+    /// </summary>
+    public static readonly TimeSpan RaceTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>
     /// The timing of a provider that expires a lease after the timeout that the caller passes.
     /// </summary>
     /// <param name="timeout">The timeout to pass to the provider.</param>

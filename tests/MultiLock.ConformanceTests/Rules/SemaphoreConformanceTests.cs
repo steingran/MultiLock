@@ -87,11 +87,11 @@ public abstract class SemaphoreConformanceTests : ConformanceTestBase, IAsyncLif
     }
 
     /// <summary>
-    /// Acquires a slot with the timeout of <see cref="Timing"/>.
+    /// Acquires a slot with the given timeout, or with the timeout of <see cref="Timing"/>.
     /// </summary>
     protected Task<bool> AcquireAsync(ISemaphoreProvider provider, string semaphore, string holder, int maxCount,
-        IReadOnlyDictionary<string, string>? metadata = null) =>
-        provider.TryAcquireAsync(semaphore, holder, maxCount, metadata ?? NoMetadata, Timing.Timeout);
+        IReadOnlyDictionary<string, string>? metadata = null, TimeSpan? timeout = null) =>
+        provider.TryAcquireAsync(semaphore, holder, maxCount, metadata ?? NoMetadata, timeout ?? Timing.Timeout);
 
     [SkippableFact]
     [Rule("SEM-01")]
@@ -298,7 +298,7 @@ public abstract class SemaphoreConformanceTests : ConformanceTestBase, IAsyncLif
         Task<bool>[] attempts = instances.Select((provider, i) => Task.Run(async () =>
         {
             await start.Task;
-            return await AcquireAsync(provider, semaphore, $"holder-{i}", maxCount);
+            return await AcquireAsync(provider, semaphore, $"holder-{i}", maxCount, timeout: LeaseTiming.RaceTimeout);
         })).ToArray();
         start.SetResult();
         bool[] results = await Task.WhenAll(attempts);
@@ -307,7 +307,7 @@ public abstract class SemaphoreConformanceTests : ConformanceTestBase, IAsyncLif
         // must not all lose. A provider may grant fewer than maxCount in one burst.
         int granted = results.Count(acquired => acquired);
         granted.ShouldBeInRange(1, maxCount, "at least one contender must win, and no more than maxCount");
-        (await instances[0].GetCurrentCountAsync(semaphore, Timing.Timeout)).ShouldBe(granted);
+        (await instances[0].GetCurrentCountAsync(semaphore, LeaseTiming.RaceTimeout)).ShouldBe(granted);
         (await instances[0].GetHoldersAsync(semaphore)).Count.ShouldBe(granted);
     });
 
