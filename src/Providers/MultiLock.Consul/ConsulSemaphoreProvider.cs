@@ -168,7 +168,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
                 // Renewal failed or the slot was lost: drop the stale session before re-acquiring so
                 // it does not linger and consume capacity until its TTL expires.
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, existingSessionId);
                 try
                 {
                     await consulClient.Session.Destroy(existingSessionId, cancellationToken);
@@ -321,7 +321,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
             await consulClient.Session.Destroy(sessionId, cancellationToken);
             // Only remove from local state after a successful Destroy.
-            RemoveSession(semaphoreName, holderId);
+            RemoveSession(semaphoreName, holderId, sessionId);
             logger.LogInformation("Released slot for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
         }
@@ -367,7 +367,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             }
             catch (SessionExpiredException ex)
             {
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, sessionId);
                 logger.LogWarning(ex, "Consul session {SessionId} for holder {HolderId} in semaphore {SemaphoreName} has expired - slot lost",
                     sessionId, holderId, semaphoreName);
                 return false;
@@ -375,7 +375,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
             if (renewResult.Response == null)
             {
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, sessionId);
                 return false;
             }
 
@@ -383,7 +383,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             // drop local tracking and report the heartbeat as failed so the service re-acquires.
             if (!await UpdateHolderKeyAsync(semaphoreName, holderId, sessionId, metadata, cancellationToken))
             {
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, sessionId);
                 logger.LogWarning("Heartbeat update for holder {HolderId} in semaphore {SemaphoreName} found no holder key - slot lost",
                     holderId, semaphoreName);
                 return false;
@@ -623,12 +623,17 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         };
 
         WriteResult<bool> casResult = await consulClient.KV.CAS(kvPair, cancellationToken);
-        if (!casResult.Response)
-            logger.LogDebug("CAS heartbeat update for holder {HolderId} in semaphore {SemaphoreName} was rejected (concurrent modification)", holderId, semaphoreName);
+        if (casResult.Response)
+            return true;
 
-        // The key existed; a rejected CAS just means a concurrent refresh won the race, which still
-        // means the holder is alive. Only a missing key (handled above) indicates a lost slot.
-        return true;
+        logger.LogDebug("CAS heartbeat update for holder {HolderId} in semaphore {SemaphoreName} was rejected (concurrent modification)", holderId, semaphoreName);
+
+        // A rejected CAS means the key changed after the read. A concurrent refresh by this holder
+        // still means the holder is alive, but the key can also have been deleted and written again
+        // by another session, so read it again and check the owner.
+        var queryOptions = new QueryOptions { Consistency = ConsistencyMode.Consistent };
+        QueryResult<KVPair>? reread = await consulClient.KV.Get(holderKey, queryOptions, cancellationToken);
+        return reread.Response?.Value != null && reread.Response.Session == sessionId;
     }
 
     /// <summary>
@@ -709,14 +714,19 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         }
     }
 
-    private string? RemoveSession(string semaphoreName, string holderId)
+    /// <summary>
+    /// Stops tracking the session of a holder, but only if it is still <paramref name="expectedSessionId"/>:
+    /// a call that overlaps with another call for the same holder must not remove a newer session.
+    /// </summary>
+    private string? RemoveSession(string semaphoreName, string holderId, string expectedSessionId)
     {
         lock (sessionLock)
         {
             if (!activeSessions.TryGetValue(semaphoreName, out Dictionary<string, string>? holderSessions))
                 return null;
-            if (!holderSessions.Remove(holderId, out string? sessionId))
+            if (!holderSessions.TryGetValue(holderId, out string? sessionId) || sessionId != expectedSessionId)
                 return null;
+            holderSessions.Remove(holderId);
             sessionFencingTokens.Remove(sessionId);
             if (holderSessions.Count == 0)
                 activeSessions.Remove(semaphoreName);

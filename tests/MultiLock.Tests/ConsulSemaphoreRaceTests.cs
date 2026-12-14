@@ -40,7 +40,7 @@ public sealed class ConsulSemaphoreRaceTests
         // reads with strong consistency, and the session deletes the key when it ends.
         result.ShouldBe(SemaphoreAcquireResult.Success(12));
         consul.Requests.ShouldNotContain("PUT /v1/session/destroy/session-1");
-        consul.Requests.ShouldContain($"GET /v1/kv/{Prefix} consistent");
+        consul.Requests.Count(request => request == $"GET /v1/kv/{Prefix} consistent").ShouldBe(2, "the count check and the ranking");
         consul.SessionBodies.ShouldHaveSingleItem().ShouldContain("\"Behavior\":\"delete\"", Case.Insensitive);
     }
 
@@ -105,7 +105,7 @@ public sealed class ConsulSemaphoreRaceTests
     public async Task TryAcquire_WhenOurKeyIsGoneBeforeTheListing_ShouldRollBack()
     {
         // Arrange: the acquire succeeds, but the listing after it does not have our key.
-        await using var consul = new FakeConsul([Other("holder-a", createIndex: 10)], ownCreateIndex: null);
+        await using var consul = new FakeConsul([Other("holder-a", createIndex: 10)], ownCreateIndex: 20, ownerAfterAcquire: null);
         await using ConsulSemaphoreProvider provider = consul.CreateProvider();
 
         // Act
@@ -120,17 +120,18 @@ public sealed class ConsulSemaphoreRaceTests
     [Fact]
     public async Task TryAcquire_WhenAnotherSessionHoldsOurKeyAtTheListing_ShouldRollBack()
     {
-        // Arrange: at the listing, our key is locked by another session.
-        await using var consul = new FakeConsul([], ownCreateIndex: 10, ownSessionInListing: "session-other");
+        // Arrange: at the listing, our key was deleted and written again by another session.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10, ownerAfterAcquire: "session-other");
         await using ConsulSemaphoreProvider provider = consul.CreateProvider();
 
         // Act
         SemaphoreAcquireResult result = await provider.TryAcquireWithFencingTokenAsync(
             Semaphore, "holder-1", 3, NoMetadata, TimeSpan.FromMinutes(1));
 
-        // Assert
+        // Assert: the rollback destroys only our session; the key of the other session stays.
         result.ShouldBe(SemaphoreAcquireResult.NotAcquired);
         consul.Requests.ShouldContain("PUT /v1/session/destroy/session-1");
+        (await provider.GetCurrentCountAsync(Semaphore, TimeSpan.FromMinutes(1))).ShouldBe(1);
     }
 
     [Fact]
@@ -160,7 +161,7 @@ public sealed class ConsulSemaphoreRaceTests
         await using var consul = new FakeConsul([], ownCreateIndex: 10);
         await using ConsulSemaphoreProvider provider = consul.CreateProvider();
         (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
-        consul.OwnKeySession = "session-other";
+        consul.ReplaceOwnKey("session-other");
 
         // Act
         bool heartbeat = await provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata);
@@ -169,6 +170,39 @@ public sealed class ConsulSemaphoreRaceTests
         heartbeat.ShouldBeFalse();
         consul.Requests.ShouldNotContain(request => request.StartsWith($"PUT /v1/kv/{OwnKey}", StringComparison.Ordinal)
             && !request.Contains("acquire=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_WhenAnotherSessionReplacesTheKeyBeforeTheWrite_ShouldReportTheSlotAsLost()
+    {
+        // Arrange: we hold a slot. Between the read and the write of the heartbeat, our key is deleted and
+        // written again by another session, so the write (a check-and-set) is rejected.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        consul.OnNextCas = () => consul.ReplaceOwnKey("session-other");
+
+        // Act
+        bool heartbeat = await provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata);
+
+        // Assert
+        heartbeat.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_WhenAConcurrentHeartbeatOfOurSessionWinsTheWrite_ShouldSucceed()
+    {
+        // Arrange: we hold a slot. Between the read and the write, another heartbeat of our session changes the key.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        consul.OnNextCas = () => consul.ReplaceOwnKey("session-1");
+
+        // Act
+        bool heartbeat = await provider.UpdateHeartbeatAsync(Semaphore, "holder-1", NoMetadata);
+
+        // Assert: the key is still ours.
+        heartbeat.ShouldBeTrue();
     }
 
     [Fact]
@@ -239,36 +273,37 @@ public sealed class ConsulSemaphoreRaceTests
     /// <summary>
     /// A fake of the parts of the Consul HTTP API that the semaphore uses. The semaphore is empty at the count check
     /// (the first listing). An acquire of our key with session-1 succeeds; after it, the listings return the other
-    /// entries and our key, until session-1 is destroyed, which deletes our key.
+    /// entries and our key. Our key has one owner at a time; destroying the owner's session deletes the key.
     /// </summary>
     private sealed class FakeConsul : IAsyncDisposable
     {
         private readonly HttpListener listener = new();
         private readonly string[] otherEntries;
-        private readonly long? ownCreateIndex;
-        private readonly long ownModifyIndex;
-        private readonly string ownSessionInListing;
+        private readonly long ownCreateIndex;
+        private readonly string? ownerAfterAcquire;
         private readonly bool blockRankingListing;
         private readonly TaskCompletionSource rankingListingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource releaseBlockedListing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly ConcurrentBag<Task> responses = [];
+        private readonly object keyLock = new();
         private readonly Task serveTask;
         private int sessionsCreated;
         private int listings;
-        private volatile bool ownKeyAcquired;
-        private volatile bool ownSessionDestroyed;
+        private long ownModifyIndex;
+        // The session that locks our key, or null if the key does not exist. Guarded by keyLock.
+        private string? ownKeyOwner;
 
         public FakeConsul(
             string[] otherEntries,
-            long? ownCreateIndex,
+            long ownCreateIndex,
             long? ownModifyIndex = null,
-            string ownSessionInListing = "session-1",
+            string? ownerAfterAcquire = "session-1",
             bool blockRankingListing = false)
         {
             this.otherEntries = otherEntries;
             this.ownCreateIndex = ownCreateIndex;
-            this.ownModifyIndex = ownModifyIndex ?? ownCreateIndex ?? 0;
-            this.ownSessionInListing = ownSessionInListing;
+            this.ownModifyIndex = ownModifyIndex ?? ownCreateIndex;
+            this.ownerAfterAcquire = ownerAfterAcquire;
             this.blockRankingListing = blockRankingListing;
             Port = GetFreePort();
             listener.Prefixes.Add($"http://localhost:{Port}/");
@@ -282,10 +317,20 @@ public sealed class ConsulSemaphoreRaceTests
 
         public ConcurrentQueue<string> SessionBodies { get; } = new();
 
-        /// <summary>The session that locks our key when the key is read on its own.</summary>
-        public string OwnKeySession { get; set; } = "session-1";
+        /// <summary>Runs before the next check-and-set write of our key is applied.</summary>
+        public Action? OnNextCas { get; set; }
 
         public Task RankingListingStarted => rankingListingStarted.Task;
+
+        /// <summary>Writes our key again, locked by the given session, which changes its ModifyIndex.</summary>
+        public void ReplaceOwnKey(string session)
+        {
+            lock (keyLock)
+            {
+                ownKeyOwner = session;
+                ownModifyIndex += 100;
+            }
+        }
 
         public ConsulSemaphoreProvider CreateProvider() =>
             new(Options.Create(new ConsulSemaphoreOptions
@@ -340,10 +385,11 @@ public sealed class ConsulSemaphoreRaceTests
             }
         }
 
-        private string OwnEntry(string session) =>
-            Entry(OwnKey, session, ownCreateIndex ?? 0, ownModifyIndex);
-
-        private bool OwnKeyExists => ownKeyAcquired && !ownSessionDestroyed && ownCreateIndex != null;
+        private string? OwnEntry()
+        {
+            lock (keyLock)
+                return ownKeyOwner == null ? null : Entry(OwnKey, ownKeyOwner, ownCreateIndex, ownModifyIndex);
+        }
 
         private async Task RespondAsync(HttpListenerContext context)
         {
@@ -351,7 +397,8 @@ public sealed class ConsulSemaphoreRaceTests
             string path = request.Url!.AbsolutePath;
             string? acquire = request.QueryString["acquire"];
             string? cas = request.QueryString["cas"];
-            bool consistent = request.Url.Query.TrimStart('?').Split('&').Any(part => part == "consistent" || part.StartsWith("consistent=", StringComparison.Ordinal));
+            bool consistent = request.Url.Query.TrimStart('?').Split('&')
+                .Any(part => part == "consistent" || part.StartsWith("consistent=", StringComparison.Ordinal));
             Requests.Enqueue(acquire != null ? $"{request.HttpMethod} {path}?acquire={acquire}"
                 : cas != null ? $"{request.HttpMethod} {path}?cas={cas}"
                 : consistent ? $"{request.HttpMethod} {path} consistent"
@@ -359,6 +406,7 @@ public sealed class ConsulSemaphoreRaceTests
 
             int status = 200;
             string body;
+            string? ownEntry;
             if (path == "/v1/session/create")
             {
                 using (var reader = new StreamReader(request.InputStream, Encoding.UTF8))
@@ -371,23 +419,41 @@ public sealed class ConsulSemaphoreRaceTests
             }
             else if (path.StartsWith("/v1/session/destroy/", StringComparison.Ordinal))
             {
-                if (path == "/v1/session/destroy/session-1")
-                    ownSessionDestroyed = true;
+                string session = path["/v1/session/destroy/".Length..];
+                lock (keyLock)
+                {
+                    if (ownKeyOwner == session)
+                        ownKeyOwner = null;
+                }
+
                 body = "true";
             }
             else if (path == $"/v1/kv/{OwnKey}" && acquire != null)
             {
-                bool acquired = acquire == "session-1";
-                ownKeyAcquired |= acquired;
-                body = acquired ? "true" : "false";
+                lock (keyLock)
+                {
+                    bool acquired = acquire == "session-1" && ownKeyOwner is null or "session-1";
+                    if (acquired)
+                        ownKeyOwner = ownerAfterAcquire;
+                    body = acquired ? "true" : "false";
+                }
             }
             else if (path == $"/v1/kv/{OwnKey}" && cas != null)
             {
-                body = "true";
+                Action? beforeCas = OnNextCas;
+                OnNextCas = null;
+                beforeCas?.Invoke();
+                lock (keyLock)
+                {
+                    bool written = ownKeyOwner != null && cas == ownModifyIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (written)
+                        ownModifyIndex++;
+                    body = written ? "true" : "false";
+                }
             }
-            else if (path == $"/v1/kv/{OwnKey}" && request.HttpMethod == "GET" && OwnKeyExists)
+            else if (path == $"/v1/kv/{OwnKey}" && request.HttpMethod == "GET" && (ownEntry = OwnEntry()) != null)
             {
-                body = $"[{OwnEntry(OwnKeySession)}]";
+                body = $"[{ownEntry}]";
             }
             else if (path == $"/v1/kv/{Prefix}" && request.HttpMethod == "GET" && Interlocked.Increment(ref listings) > 1)
             {
@@ -397,7 +463,8 @@ public sealed class ConsulSemaphoreRaceTests
                     await releaseBlockedListing.Task;
                 }
 
-                IEnumerable<string> entries = OwnKeyExists ? otherEntries.Append(OwnEntry(ownSessionInListing)) : otherEntries;
+                ownEntry = OwnEntry();
+                IEnumerable<string> entries = ownEntry != null ? otherEntries.Append(ownEntry) : otherEntries;
                 body = $"[{string.Join(',', entries)}]";
             }
             else
