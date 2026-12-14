@@ -77,8 +77,8 @@ public abstract class LeaderElectionConformanceTests : ConformanceTestBase, IAsy
     }
 
     private Task<bool> AcquireAsync(ILeaderElectionProvider provider, string group, string participant,
-        IReadOnlyDictionary<string, string>? metadata = null) =>
-        provider.TryAcquireLeadershipAsync(group, participant, metadata ?? noMetadata, Timing.Timeout);
+        IReadOnlyDictionary<string, string>? metadata = null, TimeSpan? timeout = null) =>
+        provider.TryAcquireLeadershipAsync(group, participant, metadata ?? noMetadata, timeout ?? Timing.Timeout);
 
     [SkippableFact]
     [Rule("LE-01")]
@@ -328,7 +328,7 @@ public abstract class LeaderElectionConformanceTests : ConformanceTestBase, IAsy
             Task<bool>[] attempts = instances.Select((provider, i) => Task.Run(async () =>
             {
                 await start.Task;
-                return await AcquireAsync(provider, group, $"participant-{i}");
+                return await AcquireAsync(provider, group, $"participant-{i}", timeout: LeaseTiming.RaceTimeout);
             })).ToArray();
             start.SetResult();
             bool[] results = await Task.WhenAll(attempts);
