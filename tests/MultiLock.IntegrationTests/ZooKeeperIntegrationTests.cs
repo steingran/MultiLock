@@ -579,6 +579,36 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TryAcquireLeadership_WhenTheLeaderAcquiresAgainWithACanceledToken_DoesNotChangeTheLeaderInfo()
+    {
+        // Arrange
+        if (!await IsZooKeeperAvailableAsync())
+            Assert.Fail("ZooKeeper is not available");
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        await using var provider = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        const string group = "canceled-renewal-group";
+        DateTimeOffset acquiredAt = clock.GetUtcNow();
+
+        (await provider.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string> { { "term", "1" } }, TimeSpan.FromMinutes(5)))
+            .ShouldBeTrue();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Act & Assert
+        await Should.ThrowAsync<OperationCanceledException>(() => provider.TryAcquireLeadershipAsync(
+            group, "participant-1", new Dictionary<string, string> { { "term", "2" } }, TimeSpan.FromMinutes(5), canceled.Token));
+
+        LeaderInfo current = (await provider.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        current.LeadershipAcquiredAt.ShouldBe(acquiredAt);
+        current.Metadata["term"].ShouldBe("1");
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync(group, "participant-1");
+    }
+
+    [Fact]
     public async Task TryAcquireLeadership_WhenFollowerBecomesLeader_SetsLeadershipAcquiredAtToTheTakeover()
     {
         // Arrange

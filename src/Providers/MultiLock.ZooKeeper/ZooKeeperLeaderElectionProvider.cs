@@ -89,6 +89,9 @@ public sealed class ZooKeeperLeaderElectionProvider : Watcher, ILeaderElectionPr
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateLockTimeout(lockTimeout);
         await EnsureInitializedAsync(cancellationToken);
+        // EnsureInitializedAsync does not look at the token when the provider is connected. Stop a canceled
+        // call here, before it creates a node or changes the data of a node.
+        cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
