@@ -10,14 +10,30 @@ namespace MultiLock.ConformanceTests.Infrastructure;
 internal static class ContainerStart
 {
     /// <summary>
-    /// The longest time a container can take to start. The time includes a cold pull of the image,
-    /// and the SQL Server image is the largest. The conformance job in
-    /// <c>.github/workflows/build-and-test.yml</c> runs with <c>--blame-hang-timeout 180s</c>, and
-    /// a fixture start sends no test events, so this time must stay below 180 seconds.
-    /// The environment variable <c>MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS</c> overrides it,
-    /// for example on a slow local machine.
+    /// The longest time a container can take to start, including a pull of the image.
+    /// <list type="bullet">
+    /// <item>In CI (the environment variable <c>CI</c> is set), the limit is
+    /// <see cref="CiTimeout"/>.</item>
+    /// <item>Elsewhere, the limit is <see cref="LocalTimeout"/>.</item>
+    /// <item>The environment variable <c>MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS</c>
+    /// overrides both.</item>
+    /// </list>
     /// </summary>
     public static readonly TimeSpan Timeout = ReadTimeout();
+
+    /// <summary>
+    /// The limit in CI. The conformance job in <c>.github/workflows/build-and-test.yml</c> runs with
+    /// <c>--blame-hang-timeout 180s</c>, and a fixture start sends no test events, so this limit
+    /// must stay below 180 seconds. It must also allow a cold pull of the SQL Server image, the
+    /// largest image, on a GitHub runner.
+    /// </summary>
+    private static TimeSpan CiTimeout => TimeSpan.FromSeconds(150);
+
+    /// <summary>
+    /// The limit on a developer machine. A local run has no hang timeout, and on a loaded machine
+    /// SQL Server can take several minutes to start even when its image is already pulled.
+    /// </summary>
+    private static TimeSpan LocalTimeout => TimeSpan.FromMinutes(10);
 
     /// <summary>
     /// Starts the container, or throws a <see cref="TimeoutException"/> that names the image if
@@ -46,8 +62,11 @@ internal static class ContainerStart
     private static TimeSpan ReadTimeout()
     {
         string? value = Environment.GetEnvironmentVariable("MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS");
-        return int.TryParse(value, out int seconds) && seconds > 0
-            ? TimeSpan.FromSeconds(seconds)
-            : TimeSpan.FromSeconds(150);
+        if (int.TryParse(value, out int seconds) && seconds > 0)
+            return TimeSpan.FromSeconds(seconds);
+
+        // GitHub Actions and most other CI systems set CI=true.
+        bool isCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"));
+        return isCi ? CiTimeout : LocalTimeout;
     }
 }

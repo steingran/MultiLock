@@ -34,10 +34,11 @@ MULTILOCK_CONFORMANCE_LOG_LEVEL=Debug dotnet test tests/MultiLock.ConformanceTes
 The containers of different backends start and run in parallel. The tests of one backend run one
 after the other and share its container; each test uses its own election group or semaphore names.
 
-Each container must start within 150 seconds, including the image pull. If it does not, the tests of
-that backend fail with a `TimeoutException` that names the image. On a slow machine, set
-`MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS` to allow more time. In CI, keep the limit below the
-`--blame-hang-timeout` of the conformance job (180 seconds).
+Each container must start in time, including the image pull. If it does not, the tests of that
+backend fail with a `TimeoutException` that names the image. The limit is 150 seconds in CI (when the
+environment variable `CI` is set), which keeps it below the `--blame-hang-timeout` of the conformance
+job (180 seconds). Elsewhere the limit is 10 minutes. To use another limit, set
+`MULTILOCK_CONFORMANCE_START_TIMEOUT_SECONDS`.
 
 ## How the suite models processes
 
