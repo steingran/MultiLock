@@ -15,12 +15,23 @@ namespace MultiLock.Consul;
 /// <remarks>
 /// Each holder writes its own session-bound key, so acquisition is bounded <em>optimistically</em>
 /// rather than via a single atomic compare-and-set: a strongly consistent pre-check is followed by
-/// the acquire and a strongly consistent post-check that rolls back (destroys the session, which
-/// deletes the key) if the live count exceeded <c>maxCount</c>. This never grants more than
-/// <c>maxCount</c> slots under consistent reads, but under heavy contention competing callers may
-/// transiently roll each other back and spuriously report the semaphore as full; callers retry on
-/// their normal acquisition interval. All count reads use <see cref="ConsistencyMode.Consistent"/>;
-/// correctness depends on that consistency guarantee.
+/// the acquire and a strongly consistent post-check. The caller keeps the slot only if its key is
+/// among the first <c>maxCount</c> keys of the semaphore by <c>CreateIndex</c>; otherwise it rolls
+/// back (destroys the session, which deletes the key). This never grants more than <c>maxCount</c>
+/// slots under consistent reads. Contention alone cannot make every caller roll back: when many
+/// callers race for a free semaphore, the caller with the oldest key keeps its slot, unless that
+/// caller fails for another reason (for example, it is canceled or its session becomes invalid).
+/// Callers that roll back retry on their normal acquisition interval.
+/// All count reads use <see cref="ConsistencyMode.Consistent"/>; correctness depends on that
+/// consistency guarantee, on a token that can read every key under the semaphore prefix (Consul
+/// leaves out the keys that an ACL token cannot read), and on all callers of one semaphore using
+/// the same <c>maxCount</c> (each caller checks only its own <c>maxCount</c>).
+/// <para>
+/// Until a caller that lost the race has deleted its key, <see cref="GetCurrentCountAsync"/>,
+/// <see cref="GetHoldersAsync"/> and <see cref="IsHoldingAsync"/> include that key, so for a short
+/// time they can report more than <c>maxCount</c> holders. These methods are not given
+/// <c>maxCount</c> and do not rank the keys, so they report every key that exists.
+/// </para>
 /// <para>
 /// The fencing token of a slot is the Raft index of the write that acquired the holder key (the
 /// <c>ModifyIndex</c> of the key immediately after the acquire). Consul gives each write in the
@@ -42,6 +53,11 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     // The fencing token of each session in activeSessions, by session ID. Guarded by sessionLock.
     private readonly Dictionary<string, long> sessionFencingTokens = new();
     private readonly object sessionLock = new();
+    // One gate per semaphore and holder that is in use. It serializes the acquires and releases of a holder
+    // within this provider. An entry exists only while a caller holds or waits for it, because callers such as
+    // SemaphoreFactory use a new holder ID for each acquisition. Guarded by holderGatesLock.
+    private readonly Dictionary<(string SemaphoreName, string HolderId), HolderGate> holderGates = new();
+    private readonly object holderGatesLock = new();
     private volatile bool isDisposed;
 
     /// <summary>
@@ -122,6 +138,27 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateSlotTimeout(slotTimeout);
 
+        // Acquires of one holder in one semaphore run one at a time in this provider, so that an acquire
+        // that completes late cannot register its session over the session of a newer acquire.
+        HolderGate gate = await EnterHolderGateAsync(semaphoreName, holderId, cancellationToken);
+        try
+        {
+            return await TryAcquireUnderGateAsync(semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
+        }
+        finally
+        {
+            ExitHolderGate(semaphoreName, holderId, gate);
+        }
+    }
+
+    private async Task<SemaphoreAcquireResult> TryAcquireUnderGateAsync(
+        string semaphoreName,
+        string holderId,
+        int maxCount,
+        IReadOnlyDictionary<string, string> metadata,
+        TimeSpan slotTimeout,
+        CancellationToken cancellationToken)
+    {
         try
         {
             // Check if we already have a session for this holder
@@ -157,12 +194,12 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
                 // Renewal failed or the slot was lost: drop the stale session before re-acquiring so
                 // it does not linger and consume capacity until its TTL expires.
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, existingSessionId);
                 try
                 {
                     await consulClient.Session.Destroy(existingSessionId, cancellationToken);
                 }
-                catch (Exception destroyEx)
+                catch (Exception destroyEx) when (destroyEx is not OperationCanceledException)
                 {
                     logger.LogDebug(destroyEx,
                         "Failed to destroy stale session {SessionId} for holder {HolderId} before re-acquire",
@@ -217,24 +254,18 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                     return SemaphoreAcquireResult.NotAcquired;
                 }
 
-                // Post-acquisition safety check: multiple callers may have passed the pre-check
-                // simultaneously. If our acquisition pushed the live count over maxCount, roll back
-                // by destroying the session, which auto-deletes the holder key (SessionBehavior.Delete).
-                // The same strongly consistent listing gives the fencing token: the ModifyIndex of
-                // our key is the Raft index of the acquire above, because no other write has changed
-                // the key since (the first heartbeat comes after this method returns).
+                // Post-acquisition check: multiple callers may have passed the pre-check at the same
+                // time and written their keys. Each caller keeps its slot only if its key is among
+                // the first maxCount keys by CreateIndex; the others roll back by destroying their
+                // session, which deletes their holder key (SessionBehavior.Delete). Contention alone
+                // therefore cannot make a burst of contenders for a free semaphore all roll back:
+                // the oldest contender keeps its slot. The same strongly consistent listing gives the fencing token: the
+                // ModifyIndex of our key is the Raft index of the acquire above, because no other
+                // write has changed the key since (the first heartbeat comes after this method returns).
                 var queryOptions = new QueryOptions { Consistency = ConsistencyMode.Consistent };
                 QueryResult<KVPair[]>? postList = await consulClient.KV.List(
                     GetSemaphorePrefix(semaphoreName), queryOptions, cancellationToken);
                 KVPair[] holderKeys = postList.Response ?? [];
-
-                if (holderKeys.Length > maxCount)
-                {
-                    logger.LogDebug(
-                        "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - concurrent acquisition exceeded maxCount",
-                        holderId, semaphoreName);
-                    return SemaphoreAcquireResult.NotAcquired;
-                }
 
                 KVPair? ownKey = Array.Find(holderKeys, kv => kv.Key == holderKey && kv.Session == sessionId);
                 if (ownKey == null)
@@ -247,9 +278,20 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                     return SemaphoreAcquireResult.NotAcquired;
                 }
 
+                if (!IsAmongFirstKeys(holderKeys, ownKey, maxCount))
+                {
+                    logger.LogDebug(
+                        "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - at least {MaxCount} older holder keys exist",
+                        holderId, semaphoreName, maxCount);
+                    return SemaphoreAcquireResult.NotAcquired;
+                }
+
                 long fencingToken = checked((long)ownKey.ModifyIndex);
 
-                AddSession(semaphoreName, holderId, sessionId, fencingToken);
+                // Disposal destroys only the sessions that are registered when it starts, so a session
+                // cannot be registered after that; the finally block below destroys it instead.
+                if (!TryAddSession(semaphoreName, holderId, sessionId, fencingToken))
+                    throw new ObjectDisposedException(nameof(ConsulSemaphoreProvider));
                 sessionRegistered = true;
                 logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
@@ -259,7 +301,8 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             {
                 // Destroy the Consul session if we didn't successfully register it locally.
                 // This prevents orphaned sessions when an exception occurs between CreateSession
-                // and AddSession, or when we decide to roll back (Acquire returned false, post-count exceeded).
+                // and AddSession, or when we decide to roll back (Acquire returned false, key lost,
+                // or the key is not among the first maxCount keys).
                 if (!sessionRegistered)
                 {
                     try
@@ -275,7 +318,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 }
             }
         }
-        catch (Exception ex) when (ex is not SemaphoreException and not OperationCanceledException)
+        catch (Exception ex) when (ex is not SemaphoreException and not OperationCanceledException and not ObjectDisposedException)
         {
             logger.LogError(ex, "Error acquiring slot for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
@@ -293,6 +336,21 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
 
+        // A release runs through the gate of the holder, so it cannot destroy a session while an acquire
+        // renews it and reads its fencing token.
+        HolderGate gate = await EnterHolderGateAsync(semaphoreName, holderId, cancellationToken);
+        try
+        {
+            await ReleaseUnderGateAsync(semaphoreName, holderId, cancellationToken);
+        }
+        finally
+        {
+            ExitHolderGate(semaphoreName, holderId, gate);
+        }
+    }
+
+    private async Task ReleaseUnderGateAsync(string semaphoreName, string holderId, CancellationToken cancellationToken)
+    {
         try
         {
             // Look up without removing first: if Destroy fails the local mapping is preserved,
@@ -307,7 +365,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
             await consulClient.Session.Destroy(sessionId, cancellationToken);
             // Only remove from local state after a successful Destroy.
-            RemoveSession(semaphoreName, holderId);
+            RemoveSession(semaphoreName, holderId, sessionId);
             logger.LogInformation("Released slot for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
         }
@@ -353,7 +411,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             }
             catch (SessionExpiredException ex)
             {
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, sessionId);
                 logger.LogWarning(ex, "Consul session {SessionId} for holder {HolderId} in semaphore {SemaphoreName} has expired - slot lost",
                     sessionId, holderId, semaphoreName);
                 return false;
@@ -361,7 +419,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
             if (renewResult.Response == null)
             {
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, sessionId);
                 return false;
             }
 
@@ -369,7 +427,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             // drop local tracking and report the heartbeat as failed so the service re-acquires.
             if (!await UpdateHolderKeyAsync(semaphoreName, holderId, sessionId, metadata, cancellationToken))
             {
-                RemoveSession(semaphoreName, holderId);
+                RemoveSession(semaphoreName, holderId, sessionId);
                 logger.LogWarning("Heartbeat update for holder {HolderId} in semaphore {SemaphoreName} found no holder key - slot lost",
                     holderId, semaphoreName);
                 return false;
@@ -532,6 +590,77 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
+    /// <summary>
+    /// Gets the number of gates in use. For tests.
+    /// </summary>
+    internal int HolderGateCount
+    {
+        get
+        {
+            lock (holderGatesLock)
+                return holderGates.Count;
+        }
+    }
+
+    /// <summary>
+    /// Waits for the gate of a holder in a semaphore. Each successful call must be followed by one call to
+    /// <see cref="ExitHolderGate"/>. Checks again that the provider is not disposed once the gate is held,
+    /// because disposal may have started while the caller waited.
+    /// </summary>
+    private async Task<HolderGate> EnterHolderGateAsync(string semaphoreName, string holderId, CancellationToken cancellationToken)
+    {
+        (string, string) key = (semaphoreName, holderId);
+        HolderGate? gate;
+        lock (holderGatesLock)
+        {
+            if (!holderGates.TryGetValue(key, out gate))
+            {
+                gate = new HolderGate();
+                holderGates[key] = gate;
+            }
+
+            gate.References++;
+        }
+
+        try
+        {
+            await gate.Semaphore.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            ReturnHolderGate(key, gate);
+            throw;
+        }
+
+        if (isDisposed)
+        {
+            ExitHolderGate(semaphoreName, holderId, gate);
+            throw new ObjectDisposedException(nameof(ConsulSemaphoreProvider));
+        }
+
+        return gate;
+    }
+
+    private void ExitHolderGate(string semaphoreName, string holderId, HolderGate gate)
+    {
+        gate.Semaphore.Release();
+        ReturnHolderGate((semaphoreName, holderId), gate);
+    }
+
+    private void ReturnHolderGate((string, string) key, HolderGate gate)
+    {
+        lock (holderGatesLock)
+        {
+            gate.References--;
+            if (gate.References > 0)
+                return;
+
+            // No caller waits on the semaphore or holds it, because each of them holds a reference.
+            holderGates.Remove(key);
+            gate.Semaphore.Dispose();
+        }
+    }
+
     private void ThrowIfDisposed()
     {
         if (!isDisposed) return;
@@ -559,7 +688,8 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     /// </summary>
     /// <returns>
     /// <c>true</c> if the holder key still exists (and the heartbeat was refreshed);
-    /// <c>false</c> if the key no longer exists, meaning the slot has been lost.
+    /// <c>false</c> if the key no longer exists or is not locked by <paramref name="sessionId"/>, meaning the
+    /// slot has been lost.
     /// </returns>
     private async Task<bool> UpdateHolderKeyAsync(
         string semaphoreName,
@@ -573,6 +703,17 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
         if (getResult.Response?.Value == null)
             return false;
+
+        // The key can exist without belonging to this session: it was deleted and then written again by another
+        // session or without a session. Such a key is not our slot, and it is in a different place in the order
+        // of the keys, so the slot is lost.
+        if (getResult.Response.Session != sessionId)
+        {
+            logger.LogWarning(
+                "Holder key {HolderKey} in semaphore {SemaphoreName} is not locked by session {SessionId}; treating the slot as lost",
+                holderKey, semaphoreName, sessionId);
+            return false;
+        }
 
         HolderData? existingData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(getResult.Response.Value));
         if (existingData == null)
@@ -597,12 +738,52 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         };
 
         WriteResult<bool> casResult = await consulClient.KV.CAS(kvPair, cancellationToken);
-        if (!casResult.Response)
-            logger.LogDebug("CAS heartbeat update for holder {HolderId} in semaphore {SemaphoreName} was rejected (concurrent modification)", holderId, semaphoreName);
+        if (casResult.Response)
+            return true;
 
-        // The key existed; a rejected CAS just means a concurrent refresh won the race, which still
-        // means the holder is alive. Only a missing key (handled above) indicates a lost slot.
-        return true;
+        logger.LogDebug("CAS heartbeat update for holder {HolderId} in semaphore {SemaphoreName} was rejected (concurrent modification)", holderId, semaphoreName);
+
+        // A rejected CAS means the key changed after the read. A concurrent refresh by this holder
+        // still means the holder is alive, but the key can also have been deleted and written again
+        // by another session, so read it again and check the owner.
+        var queryOptions = new QueryOptions { Consistency = ConsistencyMode.Consistent };
+        QueryResult<KVPair>? reread = await consulClient.KV.Get(holderKey, queryOptions, cancellationToken);
+        return reread.Response?.Value != null && reread.Response.Session == sessionId;
+    }
+
+    /// <summary>
+    /// Tells whether a holder key is among the first <paramref name="maxCount"/> keys of a semaphore.
+    /// </summary>
+    /// <param name="holderKeys">All keys of the semaphore, from one strongly consistent listing.</param>
+    /// <param name="ownKey">The key of the caller, from the same listing.</param>
+    /// <param name="maxCount">The capacity that the caller asked for.</param>
+    /// <returns>
+    /// <c>true</c> if fewer than <paramref name="maxCount"/> keys come before <paramref name="ownKey"/>.
+    /// </returns>
+    /// <remarks>
+    /// Keys are ordered by <c>CreateIndex</c>, and by key name if two indexes are equal, so the order is
+    /// total. A heartbeat changes the <c>ModifyIndex</c> of a key but not its <c>CreateIndex</c>, so a holder
+    /// keeps its place. Every key counts, also a key that has no session, because a key that is not counted
+    /// could later be acquired with its old <c>CreateIndex</c> and come before holders that already have a slot.
+    /// <para>
+    /// This keeps the semaphore safe: a key that comes before ours was created before our acquire, so it
+    /// was in our listing if it still exists. Of any set of callers that keep a slot at the same time, the
+    /// one with the newest key saw all the others in its listing, so the set has at most
+    /// <paramref name="maxCount"/> members.
+    /// </para>
+    /// </remarks>
+    internal static bool IsAmongFirstKeys(IReadOnlyCollection<KVPair> holderKeys, KVPair ownKey, int maxCount)
+    {
+        int olderKeys = 0;
+        foreach (KVPair kv in holderKeys)
+        {
+            bool isOlder = kv.CreateIndex < ownKey.CreateIndex
+                || (kv.CreateIndex == ownKey.CreateIndex && string.CompareOrdinal(kv.Key, ownKey.Key) < 0);
+            if (isOlder)
+                olderKeys++;
+        }
+
+        return olderKeys < maxCount;
     }
 
     private string GetSemaphorePrefix(string semaphoreName)
@@ -634,10 +815,19 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         }
     }
 
-    private void AddSession(string semaphoreName, string holderId, string sessionId, long fencingToken)
+    /// <summary>
+    /// Registers the session of a holder, unless disposal has started.
+    /// </summary>
+    /// <returns><c>false</c> if the provider is disposed; the caller must then destroy the session.</returns>
+    internal bool TryAddSession(string semaphoreName, string holderId, string sessionId, long fencingToken)
     {
         lock (sessionLock)
         {
+            // DisposeAsync sets isDisposed before it takes this lock to collect the sessions, so a session
+            // that is registered here is either collected by disposal or not registered at all.
+            if (isDisposed)
+                return false;
+
             sessionFencingTokens[sessionId] = fencingToken;
             if (!activeSessions.TryGetValue(semaphoreName, out Dictionary<string, string>? holderSessions))
             {
@@ -645,22 +835,38 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 activeSessions[semaphoreName] = holderSessions;
             }
             holderSessions[holderId] = sessionId;
+            return true;
         }
     }
 
-    private string? RemoveSession(string semaphoreName, string holderId)
+    /// <summary>
+    /// Stops tracking the session of a holder, but only if it is still <paramref name="expectedSessionId"/>:
+    /// a call that overlaps with another call for the same holder must not remove a newer session.
+    /// </summary>
+    private string? RemoveSession(string semaphoreName, string holderId, string expectedSessionId)
     {
         lock (sessionLock)
         {
             if (!activeSessions.TryGetValue(semaphoreName, out Dictionary<string, string>? holderSessions))
                 return null;
-            if (!holderSessions.Remove(holderId, out string? sessionId))
+            if (!holderSessions.TryGetValue(holderId, out string? sessionId) || sessionId != expectedSessionId)
                 return null;
+            holderSessions.Remove(holderId);
             sessionFencingTokens.Remove(sessionId);
             if (holderSessions.Count == 0)
                 activeSessions.Remove(semaphoreName);
             return sessionId;
         }
+    }
+
+    /// <summary>
+    /// The gate of a holder in a semaphore, with the number of callers that hold it or wait for it.
+    /// </summary>
+    private sealed class HolderGate
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+
+        public int References { get; set; }
     }
 
     /// <summary>

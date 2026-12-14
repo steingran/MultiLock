@@ -54,11 +54,6 @@ public sealed class ConsulLeaderElectionConformanceTests(ConsulBackend backend) 
 [Collection(ConsulBackend.Collection)]
 public sealed class ConsulSemaphoreConformanceTests(ConsulBackend backend) : FencingTokenSemaphoreConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["SEM-12"] = new("TryAcquireWithFencingTokenAsync writes the holder key first and rolls back when it then sees more than maxCount keys; when many contenders race for a free semaphore, every one of them can roll back and none gets a slot (issue #227).", Strict: false),
-    };
-
     protected override LeaseTiming Timing { get; } = new(ConsulBackend.SessionTtl, ConsulBackend.ExpiryWindow);
 
     // The Consul provider does not report the tokens of holders (see SemaphoreHolder.FencingToken).
