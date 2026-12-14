@@ -853,6 +853,8 @@ builder.Services.AddAzureBlobStorageLeaderElection(
     });
 ```
 
+**Leader blobs.** The leader of a group holds a lease on the blob `{group}.json` and writes its data into the blob. The provider reports a leader only while the lease is held (lease state `Leased`, or `Breaking` until the break period ends). After a release, or when the lease expires or is broken, `GetCurrentLeaderAsync` returns `null` and `IsLeaderAsync` returns `false`. A release also clears the leader data in the blob.
+
 **Semaphore blobs.** The semaphore provider keeps the holders of a semaphore in the blob `{name}.json`. When the last holder is released, the provider deletes the blob (a conditional delete on its ETag, so that a concurrent acquisition is not lost). Fencing tokens come from 256 counter blobs, `fencing-token-buckets/000` to `fencing-token-buckets/255`. The first four bytes of the SHA-256 hash of the name select the counter of a name, so the number of blobs does not grow with the number of names (for example with one lock for each order). Several names share a counter; their tokens still increase for each name. The number of counters and the hash are fixed: do not delete or change the counter blobs.
 
 - **A holder that stops without a release** (a crash) leaves its holders blob until the name is acquired and released again: only an acquisition removes expired holders.

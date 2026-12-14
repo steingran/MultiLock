@@ -1,4 +1,7 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+using Azure.Storage.Blobs.Specialized;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -316,6 +319,125 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
         await provider.ReleaseLeadershipAsync("test-group", "participant-1");
     }
 
+    [Fact]
+    public async Task GetCurrentLeader_AfterRelease_ShouldReturnNull()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        using var observer = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        (await observer.IsLeaderAsync("test-group", "participant-1")).ShouldBeTrue();
+
+        // Act
+        await leader.ReleaseLeadershipAsync("test-group", "participant-1");
+
+        // Assert
+        (await observer.GetCurrentLeaderAsync("test-group")).ShouldBeNull();
+        (await observer.IsLeaderAsync("test-group", "participant-1")).ShouldBeFalse();
+        (await leader.IsLeaderAsync("test-group", "participant-1")).ShouldBeFalse();
+
+        // The blob no longer names the old leader.
+        BlobDownloadResult blob = (await GetBlobClient("test-group").DownloadContentAsync()).Value;
+        blob.Content.ToString().ShouldBe("{}");
+        blob.Details.LeaseState.ShouldBe(LeaseState.Available);
+    }
+
+    [Fact]
+    public async Task GetCurrentLeader_AfterLeaseExpires_ShouldReturnNull()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        options.LeaseDuration = TimeSpan.FromSeconds(15);
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        using var observer = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        (await observer.GetCurrentLeaderAsync("test-group")).ShouldNotBeNull().LeaderId.ShouldBe("participant-1");
+
+        // Act: no heartbeat, so the lease expires.
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(40);
+        LeaderInfo? current;
+        do
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(500));
+            current = await observer.GetCurrentLeaderAsync("test-group");
+        }
+        while (current != null && DateTimeOffset.UtcNow < deadline);
+
+        // Assert
+        current.ShouldBeNull("the leader must not be reported after its lease expired");
+        (await observer.IsLeaderAsync("test-group", "participant-1")).ShouldBeFalse();
+        (await GetBlobClient("test-group").GetPropertiesAsync()).Value.LeaseState.ShouldBe(LeaseState.Expired);
+    }
+
+    [Fact]
+    public async Task GetCurrentLeader_WhileLeaseIsBreaking_ShouldReturnLeader_AndNullOnceBroken()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        BlobLeaseClient leaseClient = GetBlobClient("test-group").GetBlobLeaseClient();
+
+        // Act: start a break with a long break period. The lease is still held until it ends.
+        await leaseClient.BreakAsync(TimeSpan.FromSeconds(50));
+
+        // Assert
+        (await GetBlobClient("test-group").GetPropertiesAsync()).Value.LeaseState.ShouldBe(LeaseState.Breaking);
+        (await leader.GetCurrentLeaderAsync("test-group")).ShouldNotBeNull().LeaderId.ShouldBe("participant-1");
+        (await leader.IsLeaderAsync("test-group", "participant-1")).ShouldBeTrue();
+
+        // Act: break the lease at once.
+        await leaseClient.BreakAsync(TimeSpan.Zero);
+
+        // Assert
+        (await GetBlobClient("test-group").GetPropertiesAsync()).Value.LeaseState.ShouldBe(LeaseState.Broken);
+        (await leader.GetCurrentLeaderAsync("test-group")).ShouldBeNull();
+        (await leader.IsLeaderAsync("test-group", "participant-1")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ReleaseLeadership_AfterLeaseWasLost_ShouldNotThrow()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        // Break the lease, then let another client take it, so the leader's lease ID is no longer valid.
+        BlobLeaseClient otherLease = GetBlobClient("test-group").GetBlobLeaseClient();
+        await otherLease.BreakAsync(TimeSpan.Zero);
+        await otherLease.AcquireAsync(TimeSpan.FromSeconds(15));
+
+        // Act: clearing the content and releasing the lease both fail; the release must still not throw.
+        await Should.NotThrowAsync(() => leader.ReleaseLeadershipAsync("test-group", "participant-1"));
+
+        // Assert: the content of the old leader is still there, but the other client holds the lease.
+        (await GetBlobClient("test-group").GetPropertiesAsync()).Value.LeaseState.ShouldBe(LeaseState.Leased);
+        await otherLease.ReleaseAsync();
+        (await leader.GetCurrentLeaderAsync("test-group")).ShouldBeNull();
+    }
+
     // Integration test pattern for leader election:
     // This test demonstrates the recommended approach for testing leader election services.
     // It relies on StartAsync() to trigger automatic leadership acquisition (as in production),
@@ -395,6 +517,18 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
             })
             .Build();
     }
+
+    private AzureBlobStorageLeaderElectionOptions CreateOptions() => new()
+    {
+        ConnectionString = connectionString,
+        ContainerName = containerName,
+        AutoCreateContainer = true
+    };
+
+    private BlobClient GetBlobClient(string electionGroup) =>
+        new BlobServiceClient(connectionString)
+            .GetBlobContainerClient(containerName)
+            .GetBlobClient($"{electionGroup}.json");
 
     private static async Task<bool> IsAzuriteAvailableAsync()
     {
