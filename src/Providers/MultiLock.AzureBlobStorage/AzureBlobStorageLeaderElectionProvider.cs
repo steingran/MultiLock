@@ -22,7 +22,9 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
     private readonly TimeProvider timeProvider;
     private readonly BlobServiceClient blobServiceClient;
     private readonly SemaphoreSlim initializationLock = new(1, 1);
-    private readonly Dictionary<string, string> activeLeases = new();
+    // The lease IDs that this instance holds, by election group and participant. The participant is part of the
+    // key, so that one participant on this instance can never use, renew or release the lease of another one.
+    private readonly Dictionary<(string ElectionGroup, string ParticipantId), string> activeLeases = new();
     private readonly object leaseLock = new();
     private volatile bool isInitialized;
     private volatile bool isDisposed;
@@ -82,6 +84,12 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         {
             await EnsureInitializedAsync(cancellationToken);
             BlobClient blobClient = GetBlobClient(electionGroup);
+
+            // A participant that already holds the lease renews it: acquiring a lease again fails with 409,
+            // also for its holder.
+            if (await TryRenewLeadershipAsync(blobClient, electionGroup, participantId, metadata, cancellationToken))
+                return true;
+
             BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient();
 
             // Try to acquire lease. A lease needs an existing blob: if there is none yet, create it and try again.
@@ -96,31 +104,25 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
                 leaseResponse = await leaseClient.AcquireAsync(options.LeaseDuration, cancellationToken: cancellationToken);
             }
 
-            string? leaseId = leaseResponse.Value.LeaseId;
+            string leaseId = leaseResponse.Value.LeaseId;
 
-            // Update blob content with leader information
-            var leaderData = new LeaderData
+            try
             {
-                LeaderId = participantId,
-                LeadershipAcquiredAt = timeProvider.GetUtcNow(),
-                LastHeartbeat = timeProvider.GetUtcNow(),
-                Metadata = new Dictionary<string, string>(metadata)
-            };
-
-            string json = JsonSerializer.Serialize(leaderData);
-            byte[] content = Encoding.UTF8.GetBytes(json);
-
-            // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
-            var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
-            await blobClient.UploadAsync(
-                new BinaryData(content),
-                new BlobUploadOptions { Conditions = conditions },
-                cancellationToken);
+                await WriteLeaderDataAsync(blobClient, leaseId, participantId, metadata, cancellationToken);
+            }
+            catch (Exception)
+            {
+                // The lease ID is not stored yet, so nothing could renew or release this lease later.
+                // Release it now, so that the group is not blocked until the lease expires (or forever,
+                // with an infinite lease).
+                await ReleaseUnrecordedLeaseAsync(blobClient, leaseId, electionGroup, participantId);
+                throw;
+            }
 
             // Store lease ID for later use
             lock (leaseLock)
             {
-                activeLeases[electionGroup] = leaseId;
+                activeLeases[(electionGroup, participantId)] = leaseId;
             }
 
             logger.LogInformation("Successfully acquired leadership for participant {ParticipantId} in group {ElectionGroup}",
@@ -159,7 +161,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             string? leaseId;
             lock (leaseLock)
             {
-                if (!activeLeases.Remove(electionGroup, out leaseId))
+                if (!activeLeases.Remove((electionGroup, participantId), out leaseId))
                 {
                     logger.LogWarning("No active lease found for participant {ParticipantId} in group {ElectionGroup}",
                         participantId, electionGroup);
@@ -181,7 +183,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
                 // so that a later release can try again instead of leaving the lease until it expires.
                 lock (leaseLock)
                 {
-                    activeLeases.TryAdd(electionGroup, leaseId);
+                    activeLeases.TryAdd((electionGroup, participantId), leaseId);
                 }
 
                 throw;
@@ -222,7 +224,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             await EnsureInitializedAsync(cancellationToken);
             lock (leaseLock)
             {
-                if (!activeLeases.TryGetValue(electionGroup, out leaseId))
+                if (!activeLeases.TryGetValue((electionGroup, participantId), out leaseId))
                 {
                     return false;
                 }
@@ -263,11 +265,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         {
             // Lease expired or lost, or the blob (and so its lease) was deleted. Remove the lease ID only
             // if it is still the one that this heartbeat used, so that a newer lease of the group is not forgotten.
-            lock (leaseLock)
-            {
-                if (leaseId != null && activeLeases.TryGetValue(electionGroup, out string? currentLeaseId) && currentLeaseId == leaseId)
-                    activeLeases.Remove(electionGroup);
-            }
+            if (leaseId != null)
+                ForgetLeaseIfCurrent(electionGroup, participantId, leaseId);
             return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -398,6 +397,115 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         finally
         {
             initializationLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Renews the lease of a participant that already holds it, and writes new leader data with the renewal
+    /// time as the time leadership was acquired.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> if the lease was renewed and the data written. <see langword="false"/> if this
+    /// instance holds no lease for the participant, or if the lease is lost (expired and taken, broken, or the
+    /// blob deleted); a lost lease ID is forgotten, and the caller then tries a normal acquire.
+    /// </returns>
+    /// <remarks>
+    /// Only the lease ID stored for this participant is used, never one of another participant. A renewal keeps
+    /// the duration that the lease was acquired with, also an infinite one.
+    /// </remarks>
+    private async Task<bool> TryRenewLeadershipAsync(
+        BlobClient blobClient,
+        string electionGroup,
+        string participantId,
+        IReadOnlyDictionary<string, string> metadata,
+        CancellationToken cancellationToken)
+    {
+        string? leaseId;
+        lock (leaseLock)
+        {
+            if (!activeLeases.TryGetValue((electionGroup, participantId), out leaseId))
+                return false;
+        }
+
+        try
+        {
+            await blobClient.GetBlobLeaseClient(leaseId).RenewAsync(cancellationToken: cancellationToken);
+            await WriteLeaderDataAsync(blobClient, leaseId, participantId, metadata, cancellationToken);
+        }
+        catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 412 || ex.Status == 404)
+        {
+            // The lease is lost: it expired and was taken, was broken, or the blob was deleted.
+            logger.LogDebug("Could not renew the lease of participant {ParticipantId} in group {ElectionGroup}, so it acquires again: {Error}",
+                participantId, electionGroup, ex.Message);
+            ForgetLeaseIfCurrent(electionGroup, participantId, leaseId);
+            return false;
+        }
+
+        logger.LogDebug("Renewed leadership for participant {ParticipantId} in group {ElectionGroup}",
+            participantId, electionGroup);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Writes the leader data of a participant that has just acquired or renewed the lease. The time leadership
+    /// was acquired and the last heartbeat are set to now.
+    /// </summary>
+    private async Task WriteLeaderDataAsync(
+        BlobClient blobClient,
+        string leaseId,
+        string participantId,
+        IReadOnlyDictionary<string, string> metadata,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        var leaderData = new LeaderData
+        {
+            LeaderId = participantId,
+            LeadershipAcquiredAt = now,
+            LastHeartbeat = now,
+            Metadata = new Dictionary<string, string>(metadata)
+        };
+
+        byte[] content = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(leaderData));
+
+        // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
+        var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
+        await blobClient.UploadAsync(
+            new BinaryData(content),
+            new BlobUploadOptions { Conditions = conditions },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Releases a lease that was acquired but whose ID was never stored, because writing the leader data failed.
+    /// This is best effort: a failure is logged as a warning. A lease with a duration then expires; an infinite
+    /// lease stays until somebody breaks it.
+    /// </summary>
+    private async Task ReleaseUnrecordedLeaseAsync(BlobClient blobClient, string leaseId, string electionGroup, string participantId)
+    {
+        try
+        {
+            // Not canceled with the token of the call: the call may have failed because that token was canceled.
+            await blobClient.GetBlobLeaseClient(leaseId).ReleaseAsync(cancellationToken: CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not release the new lease of participant {ParticipantId} in group {ElectionGroup} after writing the leader data failed. The group stays blocked until the lease expires, or until it is broken if the lease is infinite",
+                participantId, electionGroup);
+        }
+    }
+
+    /// <summary>
+    /// Forgets the stored lease ID of a participant, but only if it is still the given one, so that a newer
+    /// lease of the participant is not forgotten.
+    /// </summary>
+    private void ForgetLeaseIfCurrent(string electionGroup, string participantId, string leaseId)
+    {
+        lock (leaseLock)
+        {
+            if (activeLeases.TryGetValue((electionGroup, participantId), out string? currentLeaseId) && currentLeaseId == leaseId)
+                activeLeases.Remove((electionGroup, participantId));
         }
     }
 

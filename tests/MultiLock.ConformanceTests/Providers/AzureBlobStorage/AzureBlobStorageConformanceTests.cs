@@ -33,11 +33,6 @@ public sealed class AzureBlobStorageCollection : ICollectionFixture<AzureBlobSto
 [Collection(AzureBlobStorageBackend.Collection)]
 public sealed class AzureBlobStorageLeaderElectionConformanceTests(AzureBlobStorageBackend backend) : LeaderElectionConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader tries to acquire the blob lease again, gets 409 and returns false (issue #224)."),
-    };
-
     // A blob lease lasts between 15 and 60 seconds; the lock timeout of the call is not used.
     private static readonly TimeSpan leaseDuration = TimeSpan.FromSeconds(15);
 
