@@ -421,7 +421,8 @@ public class ConsulIntegrationTests : IAsyncLifetime
         await consulClient.Session.Destroy(sessionId);
 
         global::Consul.QueryResult<global::Consul.KVPair> unlocked = await consulClient.KV.Get($"{keyPrefix}/invalidated-group");
-        unlocked.Response.ShouldNotBeNull("the value must stay, so that the read has to check the lock");
+        unlocked.Response.ShouldNotBeNull("the key must stay, so that the read has to check the lock");
+        unlocked.Response.Value.ShouldBe(pair.Response.Value, "the value must stay, so that the read has to check the lock");
         unlocked.Response.Session.ShouldBeNullOrEmpty();
 
         // Assert

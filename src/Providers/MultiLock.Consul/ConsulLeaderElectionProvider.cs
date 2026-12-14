@@ -218,10 +218,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             if (renewResult?.Response == null)
             {
                 // Session expired or doesn't exist
-                lock (sessionLock)
-                {
-                    activeSessions.Remove(electionGroup);
-                }
+                RemoveSessionIfCurrent(electionGroup, sessionId);
                 return false;
             }
 
@@ -232,10 +229,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             if (getResult.Response?.Session != sessionId)
             {
                 // We no longer hold the lock
-                lock (sessionLock)
-                {
-                    activeSessions.Remove(electionGroup);
-                }
+                RemoveSessionIfCurrent(electionGroup, sessionId);
                 return false;
             }
 
@@ -417,6 +411,19 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
 
         WriteResult<string>? createResult = await consulClient.Session.Create(sessionEntry, cancellationToken);
         return createResult.Response;
+    }
+
+    /// <summary>
+    /// Forgets the session of an election group, but only if it is still the given session. A heartbeat that
+    /// finds its session lost must not forget a newer session that an acquire registered in the meantime.
+    /// </summary>
+    private void RemoveSessionIfCurrent(string electionGroup, string sessionId)
+    {
+        lock (sessionLock)
+        {
+            if (activeSessions.TryGetValue(electionGroup, out string? current) && current == sessionId)
+                activeSessions.Remove(electionGroup);
+        }
     }
 
     private string GetLeaderKey(string electionGroup)
