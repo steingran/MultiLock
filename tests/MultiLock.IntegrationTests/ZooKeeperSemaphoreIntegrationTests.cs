@@ -1,8 +1,11 @@
-﻿using Microsoft.Extensions.Logging;
+﻿using System.Text;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MultiLock.ZooKeeper;
+using org.apache.zookeeper;
 using Shouldly;
 using Xunit;
+using ZooKeeperClient = org.apache.zookeeper.ZooKeeper;
 
 namespace MultiLock.IntegrationTests;
 
@@ -197,18 +200,35 @@ public class ZooKeeperSemaphoreIntegrationTests : IAsyncLifetime
     [Fact]
     public async Task IsHoldingAsync_AfterTheHolderSessionEnds_ShouldReturnFalse()
     {
+        // A holder node of another process, created with its own ZooKeeper session. Closing that session
+        // makes the server delete the ephemeral node: no provider releases the slot.
         var options = CreateOptions();
         await using var other = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
-        var holder = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
-        var metadata = new Dictionary<string, string>();
+        (await other.HealthCheckAsync()).ShouldBeTrue();
 
-        (await holder.TryAcquireAsync("session-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
-        (await other.IsHoldingAsync("session-semaphore", "holder-1")).ShouldBeTrue();
+        string semaphorePath = $"{rootPath}/session-semaphore";
+        var owner = new ZooKeeperClient(ConnectionString, 30_000, new NoOpWatcher());
+        try
+        {
+            using (var connected = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                while (owner.getState() != ZooKeeperClient.States.CONNECTED)
+                    await Task.Delay(50, connected.Token);
+            }
 
-        // Disposing closes the session, and ZooKeeper removes the ephemeral holder node.
-        await holder.DisposeAsync();
+            await owner.createAsync(semaphorePath, [], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+            byte[] data = Encoding.UTF8.GetBytes("{\"HolderId\":\"holder-1\"}");
+            await owner.createAsync($"{semaphorePath}/holder-1-{Guid.NewGuid():N}-", data, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.EPHEMERAL_SEQUENTIAL);
+
+            (await other.IsHoldingAsync("session-semaphore", "holder-1")).ShouldBeTrue("another process holds a slot");
+        }
+        finally
+        {
+            await owner.closeAsync();
+        }
 
         (await other.IsHoldingAsync("session-semaphore", "holder-1")).ShouldBeFalse("the session of the holder ended");
+        (await other.GetCurrentCountAsync("session-semaphore", TimeSpan.FromMinutes(5))).ShouldBe(0);
     }
 
     [Fact]
@@ -244,5 +264,9 @@ public class ZooKeeperSemaphoreIntegrationTests : IAsyncLifetime
             return false;
         }
     }
-}
 
+    private sealed class NoOpWatcher : Watcher
+    {
+        public override Task process(WatchedEvent @event) => Task.CompletedTask;
+    }
+}
