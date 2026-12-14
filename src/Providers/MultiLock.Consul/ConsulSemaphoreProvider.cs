@@ -15,12 +15,19 @@ namespace MultiLock.Consul;
 /// <remarks>
 /// Each holder writes its own session-bound key, so acquisition is bounded <em>optimistically</em>
 /// rather than via a single atomic compare-and-set: a strongly consistent pre-check is followed by
-/// the acquire and a strongly consistent post-check that rolls back (destroys the session, which
-/// deletes the key) if the live count exceeded <c>maxCount</c>. This never grants more than
-/// <c>maxCount</c> slots under consistent reads, but under heavy contention competing callers may
-/// transiently roll each other back and spuriously report the semaphore as full; callers retry on
-/// their normal acquisition interval. All count reads use <see cref="ConsistencyMode.Consistent"/>;
-/// correctness depends on that consistency guarantee.
+/// the acquire and a strongly consistent post-check. The caller keeps the slot only if its key is
+/// among the first <c>maxCount</c> keys of the semaphore by <c>CreateIndex</c>; otherwise it rolls
+/// back (destroys the session, which deletes the key). This never grants more than <c>maxCount</c>
+/// slots under consistent reads, and when many callers race for a free semaphore, the caller with
+/// the oldest key keeps its slot. Callers that roll back retry on their normal acquisition interval.
+/// All count reads use <see cref="ConsistencyMode.Consistent"/>; correctness depends on that
+/// consistency guarantee.
+/// <para>
+/// Until a caller that lost the race has deleted its key, <see cref="GetCurrentCountAsync"/>,
+/// <see cref="GetHoldersAsync"/> and <see cref="IsHoldingAsync"/> include that key, so for a short
+/// time they can report more than <c>maxCount</c> holders. These methods are not given
+/// <c>maxCount</c>, so they cannot leave out the keys that lost.
+/// </para>
 /// <para>
 /// The fencing token of a slot is the Raft index of the write that acquired the holder key (the
 /// <c>ModifyIndex</c> of the key immediately after the acquire). Consul gives each write in the
@@ -217,24 +224,18 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                     return SemaphoreAcquireResult.NotAcquired;
                 }
 
-                // Post-acquisition safety check: multiple callers may have passed the pre-check
-                // simultaneously. If our acquisition pushed the live count over maxCount, roll back
-                // by destroying the session, which auto-deletes the holder key (SessionBehavior.Delete).
-                // The same strongly consistent listing gives the fencing token: the ModifyIndex of
-                // our key is the Raft index of the acquire above, because no other write has changed
-                // the key since (the first heartbeat comes after this method returns).
+                // Post-acquisition check: multiple callers may have passed the pre-check at the same
+                // time and written their keys. Each caller keeps its slot only if its key is among
+                // the first maxCount keys by CreateIndex; the others roll back by destroying their
+                // session, which deletes their holder key (SessionBehavior.Delete). The oldest
+                // contender therefore always keeps a slot, so a burst of contenders cannot all roll
+                // back. The same strongly consistent listing gives the fencing token: the
+                // ModifyIndex of our key is the Raft index of the acquire above, because no other
+                // write has changed the key since (the first heartbeat comes after this method returns).
                 var queryOptions = new QueryOptions { Consistency = ConsistencyMode.Consistent };
                 QueryResult<KVPair[]>? postList = await consulClient.KV.List(
                     GetSemaphorePrefix(semaphoreName), queryOptions, cancellationToken);
                 KVPair[] holderKeys = postList.Response ?? [];
-
-                if (holderKeys.Length > maxCount)
-                {
-                    logger.LogDebug(
-                        "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - concurrent acquisition exceeded maxCount",
-                        holderId, semaphoreName);
-                    return SemaphoreAcquireResult.NotAcquired;
-                }
 
                 KVPair? ownKey = Array.Find(holderKeys, kv => kv.Key == holderKey && kv.Session == sessionId);
                 if (ownKey == null)
@@ -244,6 +245,14 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                     logger.LogDebug(
                         "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - holder key lost after acquire",
                         holderId, semaphoreName);
+                    return SemaphoreAcquireResult.NotAcquired;
+                }
+
+                if (!IsAmongFirstKeys(holderKeys, ownKey, maxCount))
+                {
+                    logger.LogDebug(
+                        "Rolled back slot for holder {HolderId} in semaphore {SemaphoreName} - at least {MaxCount} older holder keys exist",
+                        holderId, semaphoreName, maxCount);
                     return SemaphoreAcquireResult.NotAcquired;
                 }
 
@@ -259,7 +268,8 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
             {
                 // Destroy the Consul session if we didn't successfully register it locally.
                 // This prevents orphaned sessions when an exception occurs between CreateSession
-                // and AddSession, or when we decide to roll back (Acquire returned false, post-count exceeded).
+                // and AddSession, or when we decide to roll back (Acquire returned false, key lost,
+                // or the key is not among the first maxCount keys).
                 if (!sessionRegistered)
                 {
                     try
@@ -603,6 +613,41 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         // The key existed; a rejected CAS just means a concurrent refresh won the race, which still
         // means the holder is alive. Only a missing key (handled above) indicates a lost slot.
         return true;
+    }
+
+    /// <summary>
+    /// Tells whether a holder key is among the first <paramref name="maxCount"/> keys of a semaphore.
+    /// </summary>
+    /// <param name="holderKeys">All keys of the semaphore, from one strongly consistent listing.</param>
+    /// <param name="ownKey">The key of the caller, from the same listing.</param>
+    /// <param name="maxCount">The capacity that the caller asked for.</param>
+    /// <returns>
+    /// <c>true</c> if fewer than <paramref name="maxCount"/> keys come before <paramref name="ownKey"/>.
+    /// </returns>
+    /// <remarks>
+    /// Keys are ordered by <c>CreateIndex</c>, and by key name if two indexes are equal, so the order is
+    /// total. A heartbeat changes the <c>ModifyIndex</c> of a key but not its <c>CreateIndex</c>, so a holder
+    /// keeps its place. Every key counts, also a key that has no session, because a key that is not counted
+    /// could later be acquired with its old <c>CreateIndex</c> and come before holders that already have a slot.
+    /// <para>
+    /// This keeps the semaphore safe: a key that comes before ours was created before our acquire, so it
+    /// was in our listing if it still exists. Of any set of callers that keep a slot at the same time, the
+    /// one with the newest key saw all the others in its listing, so the set has at most
+    /// <paramref name="maxCount"/> members.
+    /// </para>
+    /// </remarks>
+    internal static bool IsAmongFirstKeys(IReadOnlyCollection<KVPair> holderKeys, KVPair ownKey, int maxCount)
+    {
+        int olderKeys = 0;
+        foreach (KVPair kv in holderKeys)
+        {
+            bool isOlder = kv.CreateIndex < ownKey.CreateIndex
+                || (kv.CreateIndex == ownKey.CreateIndex && string.CompareOrdinal(kv.Key, ownKey.Key) < 0);
+            if (isOlder)
+                olderKeys++;
+        }
+
+        return olderKeys < maxCount;
     }
 
     private string GetSemaphorePrefix(string semaphoreName)

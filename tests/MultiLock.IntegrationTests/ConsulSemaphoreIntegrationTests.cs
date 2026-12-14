@@ -157,11 +157,12 @@ public class ConsulSemaphoreIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task TryAcquireAsync_ConcurrentAcquirers_NeverExceedsMaxCount()
+    public async Task TryAcquireAsync_ConcurrentAcquirers_GrantAtLeastOneAndNeverMoreThanMaxCount()
     {
         // Arrange: many independent providers (simulating separate processes) race to acquire the
         // same semaphore whose capacity is far smaller than the number of contenders. This exercises
-        // the optimistic pre-check / post-check rollback path that bounds the holder count.
+        // the optimistic pre-check / post-check rollback path that bounds the holder count, and the
+        // ranking by CreateIndex that lets the oldest contenders keep their slots.
         const int maxCount = 3;
         const int concurrency = 12;
         const string semaphore = "concurrency-semaphore";
@@ -185,7 +186,8 @@ public class ConsulSemaphoreIntegrationTests : IAsyncLifetime
             // Assert: the safety invariant — no more than maxCount callers may hold a slot, and the
             // authoritative live count must agree with the number of successful acquisitions (every
             // rolled-back acquisition has already destroyed its session/key before returning).
-            successes.ShouldBeLessThanOrEqualTo(maxCount);
+            // Progress: the semaphore was free, so the contenders must not all roll back (issue #227).
+            successes.ShouldBeInRange(1, maxCount);
 
             int count = await providers[0].GetCurrentCountAsync(semaphore, TimeSpan.FromMinutes(5));
             count.ShouldBeLessThanOrEqualTo(maxCount);
