@@ -359,6 +359,113 @@ public class ConsulIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task GetCurrentLeader_AfterRelease_ShouldReturnNull()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        var options = new ConsulLeaderElectionOptions
+        {
+            Address = "http://localhost:8500",
+            KeyPrefix = keyPrefix,
+            SessionTtl = TimeSpan.FromSeconds(60),
+            SessionLockDelay = TimeSpan.FromSeconds(15)
+        };
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var observer = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+        bool acquired = await leader.TryAcquireLeadershipAsync("released-group", "participant-1", metadata, TimeSpan.FromMinutes(5));
+        acquired.ShouldBeTrue();
+
+        // Act: releasing destroys the session, which unlocks the key but keeps its value (issue #225).
+        await leader.ReleaseLeadershipAsync("released-group", "participant-1");
+
+        // Assert
+        (await leader.GetCurrentLeaderAsync("released-group")).ShouldBeNull();
+        (await leader.IsLeaderAsync("released-group", "participant-1")).ShouldBeFalse();
+        (await observer.GetCurrentLeaderAsync("released-group")).ShouldBeNull();
+        (await observer.IsLeaderAsync("released-group", "participant-1")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task GetCurrentLeader_AfterTheSessionIsInvalidated_ShouldReturnNull()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        var options = new ConsulLeaderElectionOptions
+        {
+            Address = "http://localhost:8500",
+            KeyPrefix = keyPrefix,
+            SessionTtl = TimeSpan.FromSeconds(60),
+            SessionLockDelay = TimeSpan.FromSeconds(15)
+        };
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var observer = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+        bool acquired = await leader.TryAcquireLeadershipAsync("invalidated-group", "participant-1", metadata, TimeSpan.FromMinutes(5));
+        acquired.ShouldBeTrue();
+        (await observer.IsLeaderAsync("invalidated-group", "participant-1")).ShouldBeTrue();
+
+        // Act: invalidate the leader's session behind its back, as Consul does when the session TTL expires.
+        // The default session behavior (release) unlocks the key but keeps its value.
+        global::Consul.QueryResult<global::Consul.KVPair> pair = await consulClient.KV.Get($"{keyPrefix}/invalidated-group");
+        string sessionId = pair.Response.Session.ShouldNotBeNull();
+        await consulClient.Session.Destroy(sessionId);
+
+        global::Consul.QueryResult<global::Consul.KVPair> unlocked = await consulClient.KV.Get($"{keyPrefix}/invalidated-group");
+        unlocked.Response.ShouldNotBeNull("the key must stay, so that the read has to check the lock");
+        unlocked.Response.Value.ShouldBe(pair.Response.Value, "the value must stay, so that the read has to check the lock");
+        unlocked.Response.Session.ShouldBeNullOrEmpty();
+
+        // Assert
+        (await observer.GetCurrentLeaderAsync("invalidated-group")).ShouldBeNull();
+        (await observer.IsLeaderAsync("invalidated-group", "participant-1")).ShouldBeFalse();
+        (await leader.IsLeaderAsync("invalidated-group", "participant-1")).ShouldBeFalse();
+        (await leader.UpdateHeartbeatAsync("invalidated-group", "participant-1", metadata)).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task UpdateHeartbeat_WhenTheKeyIsNoLongerLockedByTheSession_ShouldReturnFalse()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        var options = new ConsulLeaderElectionOptions
+        {
+            Address = "http://localhost:8500",
+            KeyPrefix = keyPrefix,
+            SessionTtl = TimeSpan.FromSeconds(60),
+            SessionLockDelay = TimeSpan.FromSeconds(15)
+        };
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+        bool acquired = await leader.TryAcquireLeadershipAsync("deleted-key-group", "participant-1", metadata, TimeSpan.FromMinutes(5));
+        acquired.ShouldBeTrue();
+
+        // Act: delete the key while the leader's session stays alive, so the session renews but no longer locks the key.
+        await consulClient.KV.Delete($"{keyPrefix}/deleted-key-group");
+
+        // Assert
+        (await leader.UpdateHeartbeatAsync("deleted-key-group", "participant-1", metadata)).ShouldBeFalse();
+        (await leader.GetCurrentLeaderAsync("deleted-key-group")).ShouldBeNull();
+
+        // Cleanup: the provider forgot the session, so release finds nothing to destroy; the session expires on its own.
+        await leader.ReleaseLeadershipAsync("deleted-key-group", "participant-1");
+    }
+
+    [Fact]
     public async Task Consul_LeaderElection_ShouldWork()
     {
         // Arrange
