@@ -200,9 +200,22 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
                     return false;
             }
 
-            // Renew the session
-            WriteResult<SessionEntry>? renewResult = await consulClient.Session.Renew(sessionId, cancellationToken);
-            if (renewResult.Response == null)
+            // Renew the session. Session.Renew throws SessionExpiredException (rather than returning a null
+            // response) when the session no longer exists, for example after its TTL expired. Either way the
+            // session no longer locks the key, so this participant is no longer the leader.
+            WriteResult<SessionEntry>? renewResult;
+            try
+            {
+                renewResult = await consulClient.Session.Renew(sessionId, cancellationToken);
+            }
+            catch (SessionExpiredException ex)
+            {
+                logger.LogWarning(ex, "Consul session {SessionId} for participant {ParticipantId} in group {ElectionGroup} has expired",
+                    sessionId, participantId, electionGroup);
+                renewResult = null;
+            }
+
+            if (renewResult?.Response == null)
             {
                 // Session expired or doesn't exist
                 lock (sessionLock)
@@ -272,6 +285,11 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             QueryResult<KVPair>? getResult = await consulClient.KV.Get(key, cancellationToken);
 
             if (getResult.Response?.Value == null)
+                return null;
+
+            // Only a key that a session locks names a leader. Destroying the session (on release) or the
+            // session expiring unlocks the key but keeps its value, so an unlocked key means that there is no leader.
+            if (string.IsNullOrEmpty(getResult.Response.Session))
                 return null;
 
             LeaderData? leaderData = JsonSerializer.Deserialize<LeaderData>(Encoding.UTF8.GetString(getResult.Response.Value));
