@@ -461,6 +461,35 @@ public class SemaphoreServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task WaitForSlotAsync_AfterStopAsync_ShouldThrowWithoutStartingAcquisition()
+    {
+        // A stopped service must not start acquisition attempts for a new waiter. The waiter fails
+        // at once, as a waiter does that StopAsync unblocks.
+        service = CreateService("stop-semaphore-wait", 1);
+        await service.StopAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(() => service.WaitForSlotAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync("stop-semaphore-wait", TimeSpan.FromSeconds(30))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithTimeout_AfterStopAsync_ShouldThrowWithoutStartingAcquisition()
+    {
+        service = CreateService("stop-semaphore-wait-timeout", 1);
+        await service.StopAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(
+            () => service.WaitForSlotAsync(TimeSpan.FromSeconds(30)).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync("stop-semaphore-wait-timeout", TimeSpan.FromSeconds(30))).ShouldBe(0);
+    }
+
+    [Fact]
     public async Task WaitForSlotAsync_WhenSlotBecomesAvailable_ReturnsOnceAcquired()
     {
         // Arrange: another holder has the only slot, so the wait cannot complete yet.
