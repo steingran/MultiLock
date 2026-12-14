@@ -136,10 +136,13 @@ internal sealed class ZooKeeperRetry
         Func<Task<(byte[] Data, int Version)>> read,
         Func<byte[], byte[]?> update,
         Func<byte[], int, Task> write,
-        CancellationToken cancellationToken) =>
-        ExecuteAsync(async () =>
+        CancellationToken cancellationToken)
+    {
+        // Count the conflicts over all connection-loss retries, so that the limit is for the whole update.
+        int conflicts = 0;
+        return ExecuteAsync(async () =>
         {
-            for (int conflicts = 0; ; conflicts++)
+            for (; ; conflicts++)
             {
                 try
                 {
@@ -162,6 +165,7 @@ internal sealed class ZooKeeperRetry
                 }
             }
         }, cancellationToken);
+    }
 
     /// <summary>
     /// How many version conflicts <see cref="UpdateDataAsync"/> handles before it gives up.

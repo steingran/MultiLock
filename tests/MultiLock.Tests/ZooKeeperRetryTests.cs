@@ -325,6 +325,27 @@ public class ZooKeeperRetryTests
         writes.ShouldBe(ZooKeeperRetry.MaxVersionConflicts + 1);
     }
 
+    [Fact]
+    public async Task UpdateData_CountsVersionConflictsOverConnectionLossRetries()
+    {
+        // A connection loss after some version conflicts does not start a new count of conflicts.
+        int writes = 0;
+
+        await Should.ThrowAsync<KeeperException.BadVersionException>(() => CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, 0)),
+            data => data,
+            (_, _) =>
+            {
+                writes++;
+                return writes == 3
+                    ? Task.FromException(new KeeperException.ConnectionLossException())
+                    : Task.FromException(new KeeperException.BadVersionException("/root/group/node"));
+            },
+            CancellationToken.None));
+
+        writes.ShouldBe(ZooKeeperRetry.MaxVersionConflicts + 2, "the conflicts, the last conflict that is thrown, and one connection loss");
+    }
+
     [Theory]
     [InlineData(1000, 0, 1000)]
     [InlineData(1000, 1, 2000)]

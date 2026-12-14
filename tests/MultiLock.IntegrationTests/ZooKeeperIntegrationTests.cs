@@ -629,11 +629,12 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
 
         (await leader.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string> { { "owner", "leader" } }, TimeSpan.FromMinutes(5)))
             .ShouldBeTrue();
-        (await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeFalse();
+        (await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "follower-1" } }, TimeSpan.FromMinutes(5)))
+            .ShouldBeFalse();
         clock.Advance(TimeSpan.FromMinutes(1));
 
         // Act - the follower acquires again, with its existing node, which is not the lowest
-        bool acquired = await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "follower" } }, TimeSpan.FromMinutes(5));
+        bool acquired = await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "follower-2" } }, TimeSpan.FromMinutes(5));
 
         // Assert
         acquired.ShouldBeFalse();
@@ -642,9 +643,16 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
         current.LeadershipAcquiredAt.ShouldBe(acquiredAt);
         current.Metadata["owner"].ShouldBe("leader");
 
+        // The follower's own node was not written either: after the leader releases, and before the follower
+        // acquires again, the node still holds the data of the follower's first acquire.
+        await leader.ReleaseLeadershipAsync(group, "participant-1");
+        LeaderInfo followerNode = (await follower.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        followerNode.LeaderId.ShouldBe("participant-2");
+        followerNode.LeadershipAcquiredAt.ShouldBe(acquiredAt);
+        followerNode.Metadata["owner"].ShouldBe("follower-1");
+
         // Cleanup
         await follower.ReleaseLeadershipAsync(group, "participant-2");
-        await leader.ReleaseLeadershipAsync(group, "participant-1");
     }
 
     [Fact]
@@ -665,9 +673,11 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
         clock.Advance(TimeSpan.FromMinutes(1));
 
         // Act
-        await provider.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "participant-2" } }, TimeSpan.FromMinutes(5));
+        bool acquired = await provider.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "participant-2" } }, TimeSpan.FromMinutes(5));
 
-        // Assert - the data of the first participant's node is not rewritten for the second participant
+        // Assert - the second participant does not lead, and the data of the first participant's node is
+        // not rewritten for it
+        acquired.ShouldBeFalse();
         LeaderInfo current = (await provider.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
         current.LeaderId.ShouldBe("participant-1");
         current.LeadershipAcquiredAt.ShouldBe(acquiredAt);
