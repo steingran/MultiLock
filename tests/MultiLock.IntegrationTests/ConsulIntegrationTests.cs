@@ -433,6 +433,39 @@ public class ConsulIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task UpdateHeartbeat_WhenTheKeyIsNoLongerLockedByTheSession_ShouldReturnFalse()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        var options = new ConsulLeaderElectionOptions
+        {
+            Address = "http://localhost:8500",
+            KeyPrefix = keyPrefix,
+            SessionTtl = TimeSpan.FromSeconds(60),
+            SessionLockDelay = TimeSpan.FromSeconds(15)
+        };
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+        bool acquired = await leader.TryAcquireLeadershipAsync("deleted-key-group", "participant-1", metadata, TimeSpan.FromMinutes(5));
+        acquired.ShouldBeTrue();
+
+        // Act: delete the key while the leader's session stays alive, so the session renews but no longer locks the key.
+        await consulClient.KV.Delete($"{keyPrefix}/deleted-key-group");
+
+        // Assert
+        (await leader.UpdateHeartbeatAsync("deleted-key-group", "participant-1", metadata)).ShouldBeFalse();
+        (await leader.GetCurrentLeaderAsync("deleted-key-group")).ShouldBeNull();
+
+        // Cleanup: the provider forgot the session, so release finds nothing to destroy; the session expires on its own.
+        await leader.ReleaseLeadershipAsync("deleted-key-group", "participant-1");
+    }
+
+    [Fact]
     public async Task Consul_LeaderElection_ShouldWork()
     {
         // Arrange
