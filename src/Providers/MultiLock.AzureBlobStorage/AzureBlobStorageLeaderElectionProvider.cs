@@ -479,7 +479,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
 
     /// <summary>
     /// Releases a lease that was acquired but whose ID was never stored, because writing the leader data failed.
-    /// This is best effort: a failure is logged, and the lease then expires.
+    /// This is best effort: a failure is logged as a warning. A lease with a duration then expires; an infinite
+    /// lease stays until somebody breaks it.
     /// </summary>
     private async Task ReleaseUnrecordedLeaseAsync(BlobClient blobClient, string leaseId, string electionGroup, string participantId)
     {
@@ -490,8 +491,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         }
         catch (Exception ex)
         {
-            logger.LogDebug("Could not release the new lease of participant {ParticipantId} in group {ElectionGroup}: {Error}",
-                participantId, electionGroup, ex.Message);
+            logger.LogWarning(ex, "Could not release the new lease of participant {ParticipantId} in group {ElectionGroup} after writing the leader data failed. The group stays blocked until the lease expires, or until it is broken if the lease is infinite",
+                participantId, electionGroup);
         }
     }
 

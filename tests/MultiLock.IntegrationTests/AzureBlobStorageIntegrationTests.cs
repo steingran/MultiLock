@@ -676,6 +676,7 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
         LeaderInfo second = (await challenger.GetCurrentLeaderAsync("test-group")).ShouldNotBeNull();
         second.LeaderId.ShouldBe("participant-1");
         second.LeadershipAcquiredAt.ShouldBeGreaterThan(first.LeadershipAcquiredAt);
+        second.LastHeartbeat.ShouldBeGreaterThan(first.LastHeartbeat);
         second.Metadata["key"].ShouldBe("second");
         (await challenger.TryAcquireLeadershipAsync("test-group", "participant-2",
             new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeFalse();
@@ -684,6 +685,32 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
         (await leader.UpdateHeartbeatAsync("test-group", "participant-1", new Dictionary<string, string>())).ShouldBeTrue();
         await leader.ReleaseLeadershipAsync("test-group", "participant-1");
         (await challenger.GetCurrentLeaderAsync("test-group")).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WhenAlreadyLeading_ShouldExtendTheLease()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        options.LeaseDuration = TimeSpan.FromSeconds(15);
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        using var challenger = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        // Act: acquire again late in the first lease, then wait until after the first lease would have expired.
+        await Task.Delay(TimeSpan.FromSeconds(10));
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        await Task.Delay(TimeSpan.FromSeconds(7));
+
+        // Assert: the renewal extended the lease, so the leader still holds it.
+        (await GetBlobClient("test-group").GetPropertiesAsync()).Value.LeaseState.ShouldBe(LeaseState.Leased);
+        (await challenger.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, TimeSpan.FromMinutes(5))).ShouldBeFalse();
+        (await challenger.GetCurrentLeaderAsync("test-group")).ShouldNotBeNull().LeaderId.ShouldBe("participant-1");
+        await leader.ReleaseLeadershipAsync("test-group", "participant-1");
     }
 
     [Fact]
