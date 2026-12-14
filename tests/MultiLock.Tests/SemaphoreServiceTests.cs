@@ -405,6 +405,32 @@ public class SemaphoreServiceTests : IAsyncLifetime
         // A GetStatusChangesAsync consumer blocks on its own subscriber channel; StopAsync must
         // complete it so the enumeration ends rather than hanging until disposal.
         service = CreateService("stop-semaphore", 1);
+        var subscriberRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task enumerationTask = Task.Run(async () =>
+        {
+            await foreach (SemaphoreChangedEventArgs _ in service.GetStatusChangesAsyncCore(CancellationToken.None, subscriberRegistered))
+            {
+                // drain
+            }
+        });
+
+        // Wait until the enumerator has registered its subscriber channel, so that StopAsync
+        // completes an active enumeration (a fixed delay is not enough on a loaded machine).
+        await subscriberRegistered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await service.StopAsync();
+
+        // Completes promptly once StopAsync completes the subscriber channel.
+        await enumerationTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task GetStatusChangesAsync_AfterStopAsync_ShouldCompleteImmediately()
+    {
+        // No event is broadcast after StopAsync, so an enumeration that starts after it must end
+        // at once instead of waiting forever.
+        service = CreateService("stop-semaphore-late", 1);
+        await service.StopAsync();
 
         Task enumerationTask = Task.Run(async () =>
         {
@@ -414,10 +440,6 @@ public class SemaphoreServiceTests : IAsyncLifetime
             }
         });
 
-        await Task.Delay(100); // let the enumerator register its subscriber channel
-        await service.StopAsync();
-
-        // Completes promptly once StopAsync completes the subscriber channel.
         await enumerationTask.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
@@ -436,6 +458,62 @@ public class SemaphoreServiceTests : IAsyncLifetime
         // The waiter is released (the channel completes without an acquisition) and surfaces a stop
         // rather than hanging indefinitely.
         await Should.ThrowAsync<ObjectDisposedException>(() => waitTask.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_AfterStopAsync_ShouldThrowWithoutStartingAcquisition()
+    {
+        // A stopped service must not start acquisition attempts for a new waiter. The waiter fails
+        // at once, as a waiter does that StopAsync unblocks.
+        service = CreateService("stop-semaphore-wait", 1);
+        await service.StopAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(() => service.WaitForSlotAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync("stop-semaphore-wait", TimeSpan.FromSeconds(30))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithTimeout_AfterStopAsync_ShouldThrowWithoutStartingAcquisition()
+    {
+        service = CreateService("stop-semaphore-wait-timeout", 1);
+        await service.StopAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(
+            () => service.WaitForSlotAsync(TimeSpan.FromSeconds(30)).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync("stop-semaphore-wait-timeout", TimeSpan.FromSeconds(30))).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartTrue_AfterStopAsync_ShouldThrowWithoutAcquiringAgain()
+    {
+        // With AutoStart = true the service holds a slot until StopAsync releases it. A wait after
+        // the stop must fail at once and must not make the service acquire again.
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = "stop-semaphore-wait-autostart",
+            MaxCount = 1,
+            AutoStart = true,
+            HeartbeatTimeout = TimeSpan.FromMinutes(5)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        service.IsHolding.ShouldBeTrue();
+
+        await service.StopAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(() => service.WaitForSlotAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        await Should.ThrowAsync<ObjectDisposedException>(
+            () => service.WaitForSlotAsync(TimeSpan.FromSeconds(30)).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync("stop-semaphore-wait-autostart", TimeSpan.FromSeconds(30))).ShouldBe(0);
     }
 
     [Fact]

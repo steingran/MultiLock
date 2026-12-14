@@ -22,12 +22,21 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     private readonly List<Channel<SemaphoreChangedEventArgs>> subscriberChannels = [];
     private readonly object subscriberLock = new();
 
+    // Set by StopAsync when it completes the subscriber channels. After that no event is broadcast
+    // again (the broadcast channel is completed), so a subscriber that registers later must have
+    // its channel completed at once. Read and written only while subscriberLock is held.
+    private bool subscribersCompleted;
+
     private SemaphoreStatus currentStatus;
     // Sends heartbeats while this instance holds a slot, and tries to acquire one while it does not and
     // should acquire in the background. See LeaseTickAsync.
     private readonly LeaseLoop leaseLoop;
     private readonly Task broadcastTask;
     private volatile bool isDisposed;
+
+    // Set by StopAsync. A stopped service never acquires again, so a new WaitForSlotAsync call fails
+    // at once and does not start the lease loop. Written only while stateLock is held.
+    private volatile bool isStopped;
 
     // Number of WaitForSlotAsync calls in progress. Changed with Interlocked, so that a waiter can
     // leave without waiting for stateLock.
@@ -156,6 +165,8 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         {
             logger.LogInformation("Stopping semaphore service for holder {HolderId}", HolderId);
 
+            isStopped = true;
+
             if (currentStatus.IsHolding)
             {
                 try
@@ -176,8 +187,11 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
             // GetStatusChangesAsync block on their own channel, not on the broadcast reader, so
             // completing only the broadcast channel would leave them hanging until DisposeAsync.
             // Each enumerator removes itself from the list in its finally block once completed.
+            // Subscribers that register after this point get a completed channel (see
+            // GetStatusChangesAsyncCoreImpl), so they end instead of waiting for events that never come.
             lock (subscriberLock)
             {
+                subscribersCompleted = true;
                 foreach (Channel<SemaphoreChangedEventArgs> channel in subscriberChannels)
                     channel.Writer.TryComplete();
             }
@@ -496,6 +510,11 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         lock (subscriberLock)
         {
             subscriberChannels.Add(subscriberChannel);
+
+            // StopAsync already completed the subscriber channels and no event is broadcast after
+            // that. Complete this channel too, so the enumeration ends instead of hanging.
+            if (subscribersCompleted)
+                subscriberChannel.Writer.TryComplete();
         }
 
         subscriberRegistered?.TrySetResult();
@@ -592,6 +611,16 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
     }
 
     /// <summary>
+    /// Throws the same exception as a waiter that <see cref="StopAsync"/> unblocks, so that a wait
+    /// that starts after the stop fails the same way.
+    /// </summary>
+    private void ThrowIfStopped()
+    {
+        if (isStopped)
+            throw new ObjectDisposedException(nameof(SemaphoreService));
+    }
+
+    /// <summary>
     /// Gets a value indicating whether the service may acquire a slot without a direct call from
     /// the caller. This is the case when <see cref="SemaphoreOptions.AutoStart"/> is true, or while
     /// a <c>WaitForSlotAsync</c> call is in progress.
@@ -607,6 +636,7 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         // With AutoStart = true the service acquires in the background in all cases.
         if (options.AutoStart)
         {
+            ThrowIfStopped();
             Interlocked.Increment(ref activeWaiters);
             return;
         }
@@ -617,6 +647,9 @@ public sealed class SemaphoreService : BackgroundService, ISemaphoreService
         await stateLock.WaitAsync(cancellationToken);
         try
         {
+            // StopAsync sets isStopped under stateLock, so this check cannot miss a stop that
+            // completes before the lease loop restarts below.
+            ThrowIfStopped();
             Interlocked.Increment(ref activeWaiters);
 
             if (!currentStatus.IsHolding)

@@ -182,6 +182,9 @@ public interface ISemaphoreService : IAsyncDisposable
     /// <param name="timeout">The maximum time to wait for a slot.</param>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>True if a slot was acquired; false if the timeout expired.</returns>
+    /// <exception cref="ObjectDisposedException">
+    /// The service is disposed or stopped, or it is stopped while the call waits.
+    /// </exception>
     Task<bool> WaitForSlotAsync(TimeSpan timeout, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -205,6 +208,9 @@ public interface ISemaphoreService : IAsyncDisposable
     /// </remarks>
     /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A task that completes when a slot is acquired.</returns>
+    /// <exception cref="ObjectDisposedException">
+    /// The service is disposed or stopped, or it is stopped while the call waits.
+    /// </exception>
     Task WaitForSlotAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
