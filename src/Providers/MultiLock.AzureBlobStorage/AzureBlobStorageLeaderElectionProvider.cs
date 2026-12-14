@@ -110,7 +110,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             string json = JsonSerializer.Serialize(leaderData);
             byte[] content = Encoding.UTF8.GetBytes(json);
 
-            var conditions = new BlobRequestConditions { LeaseId = leaseId };
+            // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
+            var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
             await blobClient.UploadAsync(
                 new BinaryData(content),
                 new BlobUploadOptions { Conditions = conditions },
@@ -246,7 +247,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             string json = JsonSerializer.Serialize(existingData);
             byte[] content = Encoding.UTF8.GetBytes(json);
 
-            var conditions = new BlobRequestConditions { LeaseId = leaseId };
+            // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
+            var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
             await blobClient.UploadAsync(
                 new BinaryData(content),
                 new BlobUploadOptions { Conditions = conditions },
