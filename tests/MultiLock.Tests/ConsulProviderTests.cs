@@ -205,4 +205,61 @@ public class ConsulProviderTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => provider.IsLeaderAsync("test", "participant", canceled.Token));
     }
+
+    [Fact]
+    public async Task TryAcquireLeadership_CanceledWhileWaitingForConsul_ShouldThrowOperationCanceledExceptionAndReleaseTheGroup()
+    {
+        // Arrange: a server that accepts connections and never answers, so the call to Consul is in flight
+        // when the token is canceled.
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var connections = new System.Collections.Concurrent.ConcurrentBag<System.Net.Sockets.TcpClient>();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                    connections.Add(await listener.AcceptTcpClientAsync());
+            }
+            catch (Exception)
+            {
+                // The listener stopped.
+            }
+        });
+
+        await using var provider = new ConsulLeaderElectionProvider(
+            Options.Create(new ConsulLeaderElectionOptions
+            {
+                Address = $"http://127.0.0.1:{port}",
+                KeyPrefix = "test-leader-election",
+                SessionTtl = TimeSpan.FromSeconds(60),
+                SessionLockDelay = TimeSpan.FromSeconds(15)
+            }),
+            logger);
+        var metadata = new Dictionary<string, string>();
+
+        try
+        {
+            // Act & Assert: the cancellation passes through unwrapped (issue #229).
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                    () => provider.TryAcquireLeadershipAsync("test", "participant", metadata, TimeSpan.FromMinutes(1), timeout.Token));
+            }
+
+            // The canceled call released the group, so the next call reaches Consul again rather than waiting.
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                    () => provider.TryAcquireLeadershipAsync("test", "participant", metadata, TimeSpan.FromMinutes(1), timeout.Token));
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            foreach (System.Net.Sockets.TcpClient connection in connections.ToArray())
+                connection.Dispose();
+        }
+    }
 }

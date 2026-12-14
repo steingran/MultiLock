@@ -46,6 +46,18 @@ public class ConsulIntegrationTests : IAsyncLifetime
             await host2.StopAsync();
             host2.Dispose();
         }
+
+        // Remove the keys that this test wrote. A released key keeps its value, because the sessions release
+        // the lock rather than delete the key.
+        try
+        {
+            using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+            await consulClient.KV.DeleteTree(keyPrefix);
+        }
+        catch (Exception)
+        {
+            // Consul is not available; there is nothing to clean up.
+        }
     }
 
     [Fact]
@@ -118,7 +130,8 @@ public class ConsulIntegrationTests : IAsyncLifetime
     [Fact]
     public async Task HeartbeatAndRelease_WithACanceledToken_ThrowOperationCanceledException()
     {
-        // Arrange: hold leadership, so the heartbeat and the release get as far as the call to Consul.
+        // Arrange: hold leadership. The canceled token stops each call while it waits for the group's gate,
+        // before it reaches Consul; ConsulProviderTests covers a cancellation while a call to Consul is in flight.
         if (!await IsConsulAvailableAsync())
             Assert.Fail("Consul is not available");
 
@@ -146,6 +159,9 @@ public class ConsulIntegrationTests : IAsyncLifetime
         await canceled.CancelAsync();
 
         // Act & Assert: the cancellation must not be wrapped in LeaderElectionProviderException (issue #229).
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.TryAcquireLeadershipAsync("canceled-group", "participant-1", metadata, TimeSpan.FromMinutes(5), canceled.Token));
+
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => provider.UpdateHeartbeatAsync("canceled-group", "participant-1", metadata, canceled.Token));
 
@@ -466,6 +482,206 @@ public class ConsulIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TryAcquireLeadership_WhileLeading_ShouldRenewWithTheSameSession()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        ConsulLeaderElectionOptions options = RenewalOptions();
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var challenger = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+        string key = $"{keyPrefix}/renew-group";
+
+        (await leader.TryAcquireLeadershipAsync("renew-group", "participant-1",
+            new Dictionary<string, string> { { "key", "first" } }, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        string sessionId = (await consulClient.KV.Get(key)).Response.Session.ShouldNotBeNull();
+        LeaderInfo first = (await leader.GetCurrentLeaderAsync("renew-group")).ShouldNotBeNull();
+        await Task.Delay(TimeSpan.FromMilliseconds(50));
+
+        // Act: acquiring again while leading is a renewal (issue #226).
+        bool renewed = await leader.TryAcquireLeadershipAsync("renew-group", "participant-1",
+            new Dictionary<string, string> { { "key", "second" } }, TimeSpan.FromMinutes(5));
+
+        // Assert
+        renewed.ShouldBeTrue();
+        (await consulClient.KV.Get(key)).Response.Session.ShouldBe(sessionId, "a renewal keeps the session that locks the key");
+        LeaderInfo second = (await challenger.GetCurrentLeaderAsync("renew-group")).ShouldNotBeNull();
+        second.LeaderId.ShouldBe("participant-1");
+        second.LeadershipAcquiredAt.ShouldBeGreaterThan(first.LeadershipAcquiredAt);
+        second.LastHeartbeat.ShouldBeGreaterThan(first.LastHeartbeat);
+        second.Metadata["key"].ShouldBe("second");
+        (await challenger.TryAcquireLeadershipAsync("renew-group", "participant-2",
+            new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeFalse();
+        (await leader.UpdateHeartbeatAsync("renew-group", "participant-1", new Dictionary<string, string>())).ShouldBeTrue();
+
+        // Cleanup
+        await leader.ReleaseLeadershipAsync("renew-group", "participant-1");
+        (await challenger.GetCurrentLeaderAsync("renew-group")).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_ForAnotherParticipantOfTheSameProvider_ShouldReturnFalse()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        using var provider = new ConsulLeaderElectionProvider(Options.Create(RenewalOptions()), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+        string key = $"{keyPrefix}/shared-provider-group";
+
+        (await provider.TryAcquireLeadershipAsync("shared-provider-group", "participant-1",
+            new Dictionary<string, string> { { "key", "value" } }, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        global::Consul.KVPair before = (await consulClient.KV.Get(key)).Response;
+
+        // Act
+        bool acquired = await provider.TryAcquireLeadershipAsync("shared-provider-group", "participant-2",
+            new Dictionary<string, string>(), TimeSpan.FromMinutes(5));
+
+        // Assert: the session of this provider locks the key for participant-1, so participant-2 does not lead.
+        acquired.ShouldBeFalse();
+        global::Consul.KVPair after = (await consulClient.KV.Get(key)).Response;
+        after.Session.ShouldBe(before.Session);
+        after.ModifyIndex.ShouldBe(before.ModifyIndex, "the value of the leader must stay untouched");
+        (await provider.IsLeaderAsync("shared-provider-group", "participant-1")).ShouldBeTrue();
+        (await provider.UpdateHeartbeatAsync("shared-provider-group", "participant-1", new Dictionary<string, string>())).ShouldBeTrue();
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync("shared-provider-group", "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_ByAnotherParticipantOfTheSameProvider_ShouldNotKeepTheLeaderAlive()
+    {
+        // Arrange: the leader stops heartbeating; only the other participant keeps trying to acquire.
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        ConsulLeaderElectionOptions options = RenewalOptions();
+        options.SessionTtl = TimeSpan.FromSeconds(10);
+        using var provider = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+
+        (await provider.TryAcquireLeadershipAsync("abandoned-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        // Act: Consul may keep a session for up to twice its TTL, so the other participant gets the key within
+        // about 20 seconds, unless its attempts renew the leader's session.
+        bool acquired = false;
+        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        while (!acquired && DateTime.UtcNow < deadline)
+        {
+            acquired = await provider.TryAcquireLeadershipAsync("abandoned-group", "participant-2", metadata, TimeSpan.FromMinutes(5));
+            if (!acquired)
+                await Task.Delay(TimeSpan.FromSeconds(1));
+        }
+
+        // Assert
+        acquired.ShouldBeTrue("attempts by another participant must not renew the session of the leader");
+        (await provider.IsLeaderAsync("abandoned-group", "participant-2")).ShouldBeTrue();
+        (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-1", metadata)).ShouldBeFalse();
+        (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-2", metadata)).ShouldBeTrue();
+
+        // A release by the former leader must not end the leadership of participant-2.
+        await provider.ReleaseLeadershipAsync("abandoned-group", "participant-1");
+        (await provider.IsLeaderAsync("abandoned-group", "participant-2")).ShouldBeTrue();
+        (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-2", metadata)).ShouldBeTrue();
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync("abandoned-group", "participant-2");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_AfterTheSessionIsInvalidated_ShouldAcquireWithANewSession()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(RenewalOptions()), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+        string key = $"{keyPrefix}/reacquire-invalidated-group";
+        var metadata = new Dictionary<string, string>();
+
+        (await leader.TryAcquireLeadershipAsync("reacquire-invalidated-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        string oldSession = (await consulClient.KV.Get(key)).Response.Session.ShouldNotBeNull();
+
+        // Invalidate the session behind the provider's back, as Consul does when the session TTL expires.
+        await consulClient.Session.Destroy(oldSession);
+
+        // Act
+        bool acquired = await leader.TryAcquireLeadershipAsync("reacquire-invalidated-group", "participant-1", metadata, TimeSpan.FromMinutes(5));
+
+        // Assert
+        acquired.ShouldBeTrue();
+        string newSession = (await consulClient.KV.Get(key)).Response.Session.ShouldNotBeNull();
+        newSession.ShouldNotBe(oldSession);
+        (await leader.IsLeaderAsync("reacquire-invalidated-group", "participant-1")).ShouldBeTrue();
+        (await leader.UpdateHeartbeatAsync("reacquire-invalidated-group", "participant-1", metadata)).ShouldBeTrue();
+
+        // Cleanup: the release destroys the new session, so the provider registered it.
+        await leader.ReleaseLeadershipAsync("reacquire-invalidated-group", "participant-1");
+        (await consulClient.Session.Info(newSession)).Response.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_AfterTheKeyIsDeleted_ShouldAcquireWithANewSessionAndDestroyTheOldOne()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(RenewalOptions()), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+        string key = $"{keyPrefix}/reacquire-deleted-group";
+        var metadata = new Dictionary<string, string>();
+
+        (await leader.TryAcquireLeadershipAsync("reacquire-deleted-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        string oldSession = (await consulClient.KV.Get(key)).Response.Session.ShouldNotBeNull();
+
+        // Delete the key while the session stays alive, so the session renews but no longer locks the key.
+        await consulClient.KV.Delete(key);
+
+        // Act
+        bool acquired = await leader.TryAcquireLeadershipAsync("reacquire-deleted-group", "participant-1", metadata, TimeSpan.FromMinutes(5));
+
+        // Assert
+        acquired.ShouldBeTrue();
+        string newSession = (await consulClient.KV.Get(key)).Response.Session.ShouldNotBeNull();
+        newSession.ShouldNotBe(oldSession);
+        (await consulClient.Session.Info(oldSession)).Response.ShouldBeNull("the session that lost the key must not linger until its TTL");
+
+        // Cleanup
+        await leader.ReleaseLeadershipAsync("reacquire-deleted-group", "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_ConcurrentCallsWhileLeading_ShouldAllReturnTrueAndKeepOneSession()
+    {
+        // Arrange
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        using var leader = new ConsulLeaderElectionProvider(Options.Create(RenewalOptions()), logger);
+        using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+        string participantId = $"participant-{Guid.NewGuid():N}";
+        var metadata = new Dictionary<string, string>();
+
+        // Act: concurrent first acquisitions and renewals of the same group on the same provider.
+        bool[] results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+            leader.TryAcquireLeadershipAsync("concurrent-group", participantId, metadata, TimeSpan.FromMinutes(5))));
+
+        // Assert
+        results.ShouldAllBe(result => result);
+        global::Consul.QueryResult<global::Consul.SessionEntry[]> sessions = await consulClient.Session.List();
+        sessions.Response.Count(session => session.Name == $"leader-election-{participantId}").ShouldBe(1);
+
+        // Cleanup
+        await leader.ReleaseLeadershipAsync("concurrent-group", participantId);
+    }
+
+    [Fact]
     public async Task Consul_LeaderElection_ShouldWork()
     {
         // Arrange
@@ -661,6 +877,17 @@ public class ConsulIntegrationTests : IAsyncLifetime
             })
             .Build();
     }
+
+    /// <summary>
+    /// Options without a lock delay, so that a session that replaces an invalidated one can lock the key at once.
+    /// </summary>
+    private ConsulLeaderElectionOptions RenewalOptions() => new()
+    {
+        Address = "http://localhost:8500",
+        KeyPrefix = keyPrefix,
+        SessionTtl = TimeSpan.FromSeconds(60),
+        SessionLockDelay = TimeSpan.Zero
+    };
 
     private async Task<bool> IsConsulAvailableAsync()
     {

@@ -37,11 +37,6 @@ public sealed class ConsulCollection : ICollectionFixture<ConsulBackend>;
 [Collection(ConsulBackend.Collection)]
 public sealed class ConsulLeaderElectionConformanceTests(ConsulBackend backend) : LeaderElectionConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader creates a new session, which cannot lock the key that the first session holds, and returns false (issue #226)."),
-    };
-
     protected override LeaseTiming Timing { get; } = new(ConsulBackend.SessionTtl, ConsulBackend.ExpiryWindow);
 
     protected override ILeaderElectionProvider CreateProvider() =>
