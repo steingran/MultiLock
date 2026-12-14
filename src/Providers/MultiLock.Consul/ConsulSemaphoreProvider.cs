@@ -1,5 +1,4 @@
-﻿using System.Collections.Concurrent;
-using System.Text;
+﻿using System.Text;
 using System.Text.Json;
 using Consul;
 using Microsoft.Extensions.DependencyInjection;
@@ -54,8 +53,11 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     // The fencing token of each session in activeSessions, by session ID. Guarded by sessionLock.
     private readonly Dictionary<string, long> sessionFencingTokens = new();
     private readonly object sessionLock = new();
-    // One gate per semaphore and holder. It serializes the acquires of a holder within this provider.
-    private readonly ConcurrentDictionary<(string SemaphoreName, string HolderId), SemaphoreSlim> holderGates = new();
+    // One gate per semaphore and holder that is in use. It serializes the acquires and releases of a holder
+    // within this provider. An entry exists only while a caller holds or waits for it, because callers such as
+    // SemaphoreFactory use a new holder ID for each acquisition. Guarded by holderGatesLock.
+    private readonly Dictionary<(string SemaphoreName, string HolderId), HolderGate> holderGates = new();
+    private readonly object holderGatesLock = new();
     private volatile bool isDisposed;
 
     /// <summary>
@@ -138,14 +140,14 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
         // Acquires of one holder in one semaphore run one at a time in this provider, so that an acquire
         // that completes late cannot register its session over the session of a newer acquire.
-        SemaphoreSlim gate = await EnterHolderGateAsync(semaphoreName, holderId, cancellationToken);
+        HolderGate gate = await EnterHolderGateAsync(semaphoreName, holderId, cancellationToken);
         try
         {
             return await TryAcquireUnderGateAsync(semaphoreName, holderId, maxCount, metadata, slotTimeout, cancellationToken);
         }
         finally
         {
-            gate.Release();
+            ExitHolderGate(semaphoreName, holderId, gate);
         }
     }
 
@@ -286,7 +288,10 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
                 long fencingToken = checked((long)ownKey.ModifyIndex);
 
-                AddSession(semaphoreName, holderId, sessionId, fencingToken);
+                // Disposal destroys only the sessions that are registered when it starts, so a session
+                // cannot be registered after that; the finally block below destroys it instead.
+                if (!TryAddSession(semaphoreName, holderId, sessionId, fencingToken))
+                    throw new ObjectDisposedException(nameof(ConsulSemaphoreProvider));
                 sessionRegistered = true;
                 logger.LogInformation("Acquired slot for holder {HolderId} in semaphore {SemaphoreName}",
                     holderId, semaphoreName);
@@ -313,7 +318,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 }
             }
         }
-        catch (Exception ex) when (ex is not SemaphoreException and not OperationCanceledException)
+        catch (Exception ex) when (ex is not SemaphoreException and not OperationCanceledException and not ObjectDisposedException)
         {
             logger.LogError(ex, "Error acquiring slot for holder {HolderId} in semaphore {SemaphoreName}",
                 holderId, semaphoreName);
@@ -331,6 +336,21 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         ParameterValidation.ValidateSemaphoreName(semaphoreName);
         ParameterValidation.ValidateHolderId(holderId);
 
+        // A release runs through the gate of the holder, so it cannot destroy a session while an acquire
+        // renews it and reads its fencing token.
+        HolderGate gate = await EnterHolderGateAsync(semaphoreName, holderId, cancellationToken);
+        try
+        {
+            await ReleaseUnderGateAsync(semaphoreName, holderId, cancellationToken);
+        }
+        finally
+        {
+            ExitHolderGate(semaphoreName, holderId, gate);
+        }
+    }
+
+    private async Task ReleaseUnderGateAsync(string semaphoreName, string holderId, CancellationToken cancellationToken)
+    {
         try
         {
             // Look up without removing first: if Destroy fails the local mapping is preserved,
@@ -571,20 +591,74 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     }
 
     /// <summary>
-    /// Waits for the gate of a holder in a semaphore. Checks again that the provider is not disposed once the
-    /// gate is held, because disposal may have started while the caller waited.
+    /// Gets the number of gates in use. For tests.
     /// </summary>
-    private async Task<SemaphoreSlim> EnterHolderGateAsync(string semaphoreName, string holderId, CancellationToken cancellationToken)
+    internal int HolderGateCount
     {
-        SemaphoreSlim gate = holderGates.GetOrAdd((semaphoreName, holderId), _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken);
+        get
+        {
+            lock (holderGatesLock)
+                return holderGates.Count;
+        }
+    }
+
+    /// <summary>
+    /// Waits for the gate of a holder in a semaphore. Each successful call must be followed by one call to
+    /// <see cref="ExitHolderGate"/>. Checks again that the provider is not disposed once the gate is held,
+    /// because disposal may have started while the caller waited.
+    /// </summary>
+    private async Task<HolderGate> EnterHolderGateAsync(string semaphoreName, string holderId, CancellationToken cancellationToken)
+    {
+        (string, string) key = (semaphoreName, holderId);
+        HolderGate? gate;
+        lock (holderGatesLock)
+        {
+            if (!holderGates.TryGetValue(key, out gate))
+            {
+                gate = new HolderGate();
+                holderGates[key] = gate;
+            }
+
+            gate.References++;
+        }
+
+        try
+        {
+            await gate.Semaphore.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            ReturnHolderGate(key, gate);
+            throw;
+        }
+
         if (isDisposed)
         {
-            gate.Release();
+            ExitHolderGate(semaphoreName, holderId, gate);
             throw new ObjectDisposedException(nameof(ConsulSemaphoreProvider));
         }
 
         return gate;
+    }
+
+    private void ExitHolderGate(string semaphoreName, string holderId, HolderGate gate)
+    {
+        gate.Semaphore.Release();
+        ReturnHolderGate((semaphoreName, holderId), gate);
+    }
+
+    private void ReturnHolderGate((string, string) key, HolderGate gate)
+    {
+        lock (holderGatesLock)
+        {
+            gate.References--;
+            if (gate.References > 0)
+                return;
+
+            // No caller waits on the semaphore or holds it, because each of them holds a reference.
+            holderGates.Remove(key);
+            gate.Semaphore.Dispose();
+        }
     }
 
     private void ThrowIfDisposed()
@@ -741,10 +815,19 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
         }
     }
 
-    private void AddSession(string semaphoreName, string holderId, string sessionId, long fencingToken)
+    /// <summary>
+    /// Registers the session of a holder, unless disposal has started.
+    /// </summary>
+    /// <returns><c>false</c> if the provider is disposed; the caller must then destroy the session.</returns>
+    internal bool TryAddSession(string semaphoreName, string holderId, string sessionId, long fencingToken)
     {
         lock (sessionLock)
         {
+            // DisposeAsync sets isDisposed before it takes this lock to collect the sessions, so a session
+            // that is registered here is either collected by disposal or not registered at all.
+            if (isDisposed)
+                return false;
+
             sessionFencingTokens[sessionId] = fencingToken;
             if (!activeSessions.TryGetValue(semaphoreName, out Dictionary<string, string>? holderSessions))
             {
@@ -752,6 +835,7 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 activeSessions[semaphoreName] = holderSessions;
             }
             holderSessions[holderId] = sessionId;
+            return true;
         }
     }
 
@@ -773,6 +857,16 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 activeSessions.Remove(semaphoreName);
             return sessionId;
         }
+    }
+
+    /// <summary>
+    /// The gate of a holder in a semaphore, with the number of callers that hold it or wait for it.
+    /// </summary>
+    private sealed class HolderGate
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+
+        public int References { get; set; }
     }
 
     /// <summary>

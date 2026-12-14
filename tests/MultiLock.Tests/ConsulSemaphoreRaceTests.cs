@@ -275,16 +275,120 @@ public sealed class ConsulSemaphoreRaceTests
         // Act: a second acquire of the same holder starts while the first one waits.
         Task<SemaphoreAcquireResult> second = provider.TryAcquireWithFencingTokenAsync(
             Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
-        await Task.Delay(TimeSpan.FromMilliseconds(300));
-        int sessionsWhileTheFirstWaits = consul.SessionsCreated;
         consul.ReleaseRankingListing();
+        SemaphoreAcquireResult firstResult = await first.WaitAsync(TimeSpan.FromSeconds(30));
+        SemaphoreAcquireResult secondResult = await second.WaitAsync(TimeSpan.FromSeconds(30));
 
         // Assert: the second acquire waited for the first, then renewed its slot with the same session and token.
-        sessionsWhileTheFirstWaits.ShouldBe(1);
-        SemaphoreAcquireResult firstResult = await first;
+        // It made no count check and no listing of its own.
         firstResult.Acquired.ShouldBeTrue();
-        (await second).ShouldBe(firstResult);
-        consul.SessionsCreated.ShouldBe(1);
+        secondResult.ShouldBe(firstResult);
+        consul.Requests.Count(request => request == $"GET /v1/kv/{Prefix} consistent").ShouldBe(2);
+        consul.Requests.Count(request => request == "PUT /v1/session/create").ShouldBe(1);
+        consul.Requests.Count(request => request == "PUT /v1/session/renew/session-1").ShouldBe(1);
+        provider.HolderGateCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Release_WhileAnAcquireRenewsTheSlot_ShouldWaitForTheAcquire()
+    {
+        // Arrange: we hold a slot. A second acquire renews it, and its read of the key waits.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        SemaphoreAcquireResult acquired = await provider.TryAcquireWithFencingTokenAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
+        acquired.Acquired.ShouldBeTrue();
+        consul.BlockNextOwnKeyGet();
+        Task<SemaphoreAcquireResult> renewal = provider.TryAcquireWithFencingTokenAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
+        await consul.OwnKeyGetBlocked.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act: a release starts during the renewal. Without the gate it would destroy the session now; give it the
+        // chance to do so before the renewal continues.
+        Task release = provider.ReleaseAsync(Semaphore, "holder-1");
+        await Task.WhenAny(release, Task.Delay(TimeSpan.FromMilliseconds(200)));
+        consul.ReleaseOwnKeyGet();
+        SemaphoreAcquireResult renewed = await renewal.WaitAsync(TimeSpan.FromSeconds(30));
+        await release.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Assert: the renewal kept the token of the slot, and the session was destroyed only after the renewal.
+        renewed.ShouldBe(acquired);
+        string[] requests = consul.Requests.ToArray();
+        int renewalWrite = Array.FindLastIndex(requests, request => request.StartsWith($"PUT /v1/kv/{OwnKey}?cas=", StringComparison.Ordinal));
+        int destroy = Array.IndexOf(requests, "PUT /v1/session/destroy/session-1");
+        renewalWrite.ShouldBeGreaterThanOrEqualTo(0);
+        destroy.ShouldBeGreaterThan(renewalWrite);
+        provider.HolderGateCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task HolderGates_ShouldBeRemovedAfterUse()
+    {
+        // Arrange
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+
+        // An acquire and a release.
+        (await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1))).ShouldBeTrue();
+        provider.HolderGateCount.ShouldBe(0);
+        await provider.ReleaseAsync(Semaphore, "holder-1");
+        provider.HolderGateCount.ShouldBe(0);
+
+        // A release of a holder that has no slot.
+        await provider.ReleaseAsync(Semaphore, "holder-2");
+        provider.HolderGateCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task HolderGates_ShouldBeRemovedAfterAFailedAcquire()
+    {
+        // Arrange: an older key takes the only slot, so the acquire rolls back.
+        await using var consul = new FakeConsul([Other("holder-a", createIndex: 5)], ownCreateIndex: 10);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+
+        // Act
+        bool acquired = await provider.TryAcquireAsync(Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1));
+
+        // Assert
+        acquired.ShouldBeFalse();
+        provider.HolderGateCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task HolderGates_ShouldBeRemovedAfterACanceledWaitAndACanceledAcquire()
+    {
+        // Arrange: the first acquire holds the gate and waits in its listing; a second acquire waits for the gate.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10, blockRankingListing: true);
+        await using ConsulSemaphoreProvider provider = consul.CreateProvider();
+        using var firstCancellation = new CancellationTokenSource();
+        using var secondCancellation = new CancellationTokenSource();
+        Task<bool> first = provider.TryAcquireAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1), firstCancellation.Token);
+        await consul.RankingListingStarted.WaitAsync(TimeSpan.FromSeconds(30));
+        Task<bool> second = provider.TryAcquireAsync(
+            Semaphore, "holder-1", 1, NoMetadata, TimeSpan.FromMinutes(1), secondCancellation.Token);
+
+        // Act & Assert: the canceled wait gives its reference back; the gate stays for the first acquire.
+        await secondCancellation.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => second.WaitAsync(TimeSpan.FromSeconds(30)));
+        provider.HolderGateCount.ShouldBe(1);
+
+        // The first acquire is canceled in its listing; then no gate is left.
+        await firstCancellation.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(30)));
+        provider.HolderGateCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task TryAddSession_AfterDisposal_ShouldRefuseTheSession()
+    {
+        // An acquire that completes after disposal started must not register a session that disposal never
+        // destroys; it destroys the session itself.
+        await using var consul = new FakeConsul([], ownCreateIndex: 10);
+        ConsulSemaphoreProvider provider = consul.CreateProvider();
+        await provider.DisposeAsync();
+
+        provider.TryAddSession(Semaphore, "holder-1", "session-1", 10).ShouldBeFalse();
     }
 
     [Fact]
@@ -439,8 +543,6 @@ public sealed class ConsulSemaphoreRaceTests
             lock (keyLock)
                 ownKeyOwner = null;
         }
-
-        public int SessionsCreated => Volatile.Read(ref sessionsCreated);
 
 
         /// <summary>Writes our key again, locked by the given session, which changes its ModifyIndex.</summary>
