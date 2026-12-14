@@ -35,6 +35,18 @@ public class ConsulIntegrationTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        // Remove the keys that this test wrote. A released key keeps its value, because the sessions release
+        // the lock rather than delete the key.
+        try
+        {
+            using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+            await consulClient.KV.DeleteTree(keyPrefix);
+        }
+        catch (Exception)
+        {
+            // Consul is not available; there is nothing to clean up.
+        }
+
         if (host1 != null)
         {
             await host1.StopAsync();
@@ -537,6 +549,41 @@ public class ConsulIntegrationTests : IAsyncLifetime
 
         // Cleanup
         await provider.ReleaseLeadershipAsync("shared-provider-group", "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_ByAnotherParticipantOfTheSameProvider_ShouldNotKeepTheLeaderAlive()
+    {
+        // Arrange: the leader stops heartbeating; only the other participant keeps trying to acquire.
+        if (!await IsConsulAvailableAsync())
+            Assert.Fail("Consul is not available");
+
+        ConsulLeaderElectionOptions options = RenewalOptions();
+        options.SessionTtl = TimeSpan.FromSeconds(10);
+        using var provider = new ConsulLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+
+        (await provider.TryAcquireLeadershipAsync("abandoned-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        // Act: Consul may keep a session for up to twice its TTL, so the other participant gets the key within
+        // about 20 seconds, unless its attempts renew the leader's session.
+        bool acquired = false;
+        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        while (!acquired && DateTime.UtcNow < deadline)
+        {
+            acquired = await provider.TryAcquireLeadershipAsync("abandoned-group", "participant-2", metadata, TimeSpan.FromMinutes(5));
+            if (!acquired)
+                await Task.Delay(TimeSpan.FromSeconds(1));
+        }
+
+        // Assert
+        acquired.ShouldBeTrue("attempts by another participant must not renew the session of the leader");
+        (await provider.IsLeaderAsync("abandoned-group", "participant-2")).ShouldBeTrue();
+        (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-1", metadata)).ShouldBeFalse();
+        (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-2", metadata)).ShouldBeTrue();
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync("abandoned-group", "participant-2");
     }
 
     [Fact]

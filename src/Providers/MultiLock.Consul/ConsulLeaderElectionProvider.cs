@@ -19,7 +19,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
     private readonly ILogger<ConsulLeaderElectionProvider> logger;
     private readonly TimeProvider timeProvider;
     private readonly ConsulClient consulClient;
-    private readonly Dictionary<string, string> activeSessions = new();
+    private readonly Dictionary<string, ActiveSession> activeSessions = new();
     private readonly object sessionLock = new();
 
     // One gate per election group. It serializes acquire, heartbeat and release of a group within this
@@ -90,8 +90,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         ParameterValidation.ValidateMetadata(metadata);
         ParameterValidation.ValidateLockTimeout(lockTimeout);
 
-        SemaphoreSlim gate = GetGroupGate(electionGroup);
-        await gate.WaitAsync(cancellationToken);
+        SemaphoreSlim gate = await EnterGroupGateAsync(electionGroup, cancellationToken);
         try
         {
             bool? renewed = await TryRenewLeadershipAsync(electionGroup, participantId, metadata, cancellationToken);
@@ -127,7 +126,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             {
                 lock (sessionLock)
                 {
-                    activeSessions[electionGroup] = sessionId;
+                    activeSessions[electionGroup] = new ActiveSession(sessionId, participantId);
                 }
 
                 logger.LogInformation("Successfully acquired leadership for participant {ParticipantId} in group {ElectionGroup}",
@@ -168,14 +167,13 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         ParameterValidation.ValidateElectionGroup(electionGroup);
         ParameterValidation.ValidateParticipantId(participantId);
 
-        SemaphoreSlim gate = GetGroupGate(electionGroup);
-        await gate.WaitAsync(cancellationToken);
+        SemaphoreSlim gate = await EnterGroupGateAsync(electionGroup, cancellationToken);
         try
         {
-            string? sessionId;
+            ActiveSession? session;
             lock (sessionLock)
             {
-                if (!activeSessions.Remove(electionGroup, out sessionId))
+                if (!activeSessions.Remove(electionGroup, out session))
                 {
                     logger.LogWarning("No active session found for participant {ParticipantId} in group {ElectionGroup}",
                         participantId, electionGroup);
@@ -184,7 +182,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             }
 
             // Destroy the session, which will automatically release any locks
-            await consulClient.Session.Destroy(sessionId, cancellationToken);
+            await consulClient.Session.Destroy(session.SessionId, cancellationToken);
 
             logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -213,15 +211,18 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
 
-        SemaphoreSlim gate = GetGroupGate(electionGroup);
-        await gate.WaitAsync(cancellationToken);
+        SemaphoreSlim gate = await EnterGroupGateAsync(electionGroup, cancellationToken);
         try
         {
-            string? sessionId;
+            string sessionId;
             lock (sessionLock)
             {
-                if (!activeSessions.TryGetValue(electionGroup, out sessionId))
+                // A session that this provider holds for another participant of the group does not make this
+                // participant the leader, and must not be kept alive on its behalf.
+                if (!activeSessions.TryGetValue(electionGroup, out ActiveSession? session) || session.ParticipantId != participantId)
                     return false;
+
+                sessionId = session.SessionId;
             }
 
             // Renew the session. Session.Renew throws SessionExpiredException (rather than returning a null
@@ -387,7 +388,7 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         var sessionsToDestroy = new List<string>();
         lock (sessionLock)
         {
-            sessionsToDestroy.AddRange(activeSessions.Values);
+            sessionsToDestroy.AddRange(activeSessions.Values.Select(session => session.SessionId));
             activeSessions.Clear();
         }
 
@@ -456,11 +457,30 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         IReadOnlyDictionary<string, string> metadata,
         CancellationToken cancellationToken)
     {
-        string? sessionId;
+        ActiveSession? session;
         lock (sessionLock)
         {
-            if (!activeSessions.TryGetValue(electionGroup, out sessionId))
+            if (!activeSessions.TryGetValue(electionGroup, out session))
                 return null;
+        }
+
+        string sessionId = session.SessionId;
+        string key = GetLeaderKey(electionGroup);
+
+        if (session.ParticipantId != participantId)
+        {
+            // This provider holds the group's session for another participant. Do not renew that session: a
+            // participant that keeps trying to acquire must not keep a leader that stopped heartbeating alive.
+            QueryResult<KVPair>? current = await consulClient.KV.Get(key, cancellationToken);
+            if (current.Response?.Session == sessionId)
+            {
+                logger.LogDebug("Failed to acquire leadership for participant {ParticipantId} in group {ElectionGroup}: the group is led by {LeaderId}",
+                    participantId, electionGroup, session.ParticipantId);
+                return false;
+            }
+
+            await ForgetLostSessionAsync(electionGroup, sessionId, cancellationToken);
+            return null;
         }
 
         // Session.Renew throws SessionExpiredException when the session no longer exists.
@@ -483,23 +503,10 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         }
 
         // Only the key's lock proves leadership: the value alone stays after the lock is gone.
-        string key = GetLeaderKey(electionGroup);
         QueryResult<KVPair>? getResult = await consulClient.KV.Get(key, cancellationToken);
 
         if (getResult.Response?.Session == sessionId)
         {
-            LeaderData? existingData = getResult.Response.Value == null
-                ? null
-                : JsonSerializer.Deserialize<LeaderData>(Encoding.UTF8.GetString(getResult.Response.Value));
-
-            if (existingData != null && existingData.LeaderId != participantId)
-            {
-                // This provider's session holds the key for another participant of the group.
-                logger.LogDebug("Failed to acquire leadership for participant {ParticipantId} in group {ElectionGroup}: the group is led by {LeaderId}",
-                    participantId, electionGroup, existingData.LeaderId);
-                return false;
-            }
-
             DateTimeOffset now = timeProvider.GetUtcNow();
             var leaderData = new LeaderData
             {
@@ -527,8 +534,16 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             }
         }
 
-        // The session is alive but no longer locks the key. Forget it, destroy it so that it does not linger
-        // until its TTL runs out, and let the caller acquire with a new session.
+        await ForgetLostSessionAsync(electionGroup, sessionId, cancellationToken);
+        return null;
+    }
+
+    /// <summary>
+    /// Forgets a session that is alive but no longer locks the key of the election group, and destroys it, so
+    /// that it does not linger until its TTL runs out. Failing to destroy it is logged but not an error.
+    /// </summary>
+    private async Task ForgetLostSessionAsync(string electionGroup, string sessionId, CancellationToken cancellationToken)
+    {
         RemoveSessionIfCurrent(electionGroup, sessionId);
         try
         {
@@ -539,12 +554,24 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             logger.LogWarning(ex, "Error destroying Consul session {SessionId} that no longer locks the key of group {ElectionGroup}",
                 sessionId, electionGroup);
         }
-
-        return null;
     }
 
-    private SemaphoreSlim GetGroupGate(string electionGroup) =>
-        groupGates.GetOrAdd(electionGroup, _ => new SemaphoreSlim(1, 1));
+    /// <summary>
+    /// Waits for the gate of the election group. Checks again that the provider is not disposed once the gate
+    /// is held, because disposal may have started while the caller waited.
+    /// </summary>
+    private async Task<SemaphoreSlim> EnterGroupGateAsync(string electionGroup, CancellationToken cancellationToken)
+    {
+        SemaphoreSlim gate = groupGates.GetOrAdd(electionGroup, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        if (isDisposed)
+        {
+            gate.Release();
+            throw new ObjectDisposedException(nameof(ConsulLeaderElectionProvider));
+        }
+
+        return gate;
+    }
 
     /// <summary>
     /// Forgets the session of an election group, but only if it is still the given session. A heartbeat that
@@ -554,10 +581,15 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
     {
         lock (sessionLock)
         {
-            if (activeSessions.TryGetValue(electionGroup, out string? current) && current == sessionId)
+            if (activeSessions.TryGetValue(electionGroup, out ActiveSession? current) && current.SessionId == sessionId)
                 activeSessions.Remove(electionGroup);
         }
     }
+
+    /// <summary>
+    /// The session that this provider holds for an election group, and the participant it holds it for.
+    /// </summary>
+    private sealed record ActiveSession(string SessionId, string ParticipantId);
 
     private string GetLeaderKey(string electionGroup)
     {
