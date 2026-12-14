@@ -529,7 +529,21 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
                 Session = sessionId
             };
 
-            WriteResult<bool>? acquireResult = await consulClient.KV.Acquire(kvPair, cancellationToken);
+            WriteResult<bool>? acquireResult;
+            try
+            {
+                acquireResult = await consulClient.KV.Acquire(kvPair, cancellationToken);
+            }
+            catch (ConsulRequestException ex) when (IsInvalidSessionError(ex))
+            {
+                // The session was invalidated after it was renewed, for example because it expired or was
+                // destroyed. It no longer locks the key, so acquire with a new session.
+                logger.LogDebug(ex, "Consul session {SessionId} for group {ElectionGroup} became invalid during renewal; acquiring with a new session",
+                    sessionId, electionGroup);
+                RemoveSessionIfCurrent(electionGroup, sessionId);
+                return null;
+            }
+
             if (acquireResult.Response)
             {
                 logger.LogInformation("Renewed leadership for participant {ParticipantId} in group {ElectionGroup}",
@@ -541,6 +555,15 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
         await ForgetLostSessionAsync(electionGroup, sessionId, cancellationToken);
         return null;
     }
+
+    /// <summary>
+    /// Tells whether Consul refused a KV acquire because the session does not exist (any more). Consul answers
+    /// such a request with HTTP 500 and the message <c>invalid session "&lt;id&gt;"</c>; other errors are not
+    /// session errors and must not be hidden.
+    /// </summary>
+    private static bool IsInvalidSessionError(ConsulRequestException ex) =>
+        ex.StatusCode == System.Net.HttpStatusCode.InternalServerError &&
+        ex.Message.Contains("invalid session", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Forgets a session that is alive but no longer locks the key of the election group, and destroys it, so
