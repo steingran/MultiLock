@@ -205,10 +205,10 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         ParameterValidation.ValidateParticipantId(participantId);
         ParameterValidation.ValidateMetadata(metadata);
 
+        string? leaseId = null;
         try
         {
             await EnsureInitializedAsync(cancellationToken);
-            string? leaseId;
             lock (leaseLock)
             {
                 if (!activeLeases.TryGetValue(electionGroup, out leaseId))
@@ -249,10 +249,12 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         }
         catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 412)
         {
-            // Lease expired or lost
+            // Lease expired or lost. Remove the lease ID only if it is still the one that this
+            // heartbeat used, so that a newer lease of the group is not forgotten.
             lock (leaseLock)
             {
-                activeLeases.Remove(electionGroup);
+                if (leaseId != null && activeLeases.TryGetValue(electionGroup, out string? currentLeaseId) && currentLeaseId == leaseId)
+                    activeLeases.Remove(electionGroup);
             }
             return false;
         }

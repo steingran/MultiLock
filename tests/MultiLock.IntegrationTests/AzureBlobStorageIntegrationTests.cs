@@ -1,4 +1,5 @@
-﻿using Azure.Storage.Blobs;
+﻿using Azure;
+using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
 using Microsoft.Extensions.DependencyInjection;
@@ -56,7 +57,7 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
         {
             await new BlobServiceClient(connectionString).GetBlobContainerClient(containerName).DeleteIfExistsAsync();
         }
-        catch (Exception)
+        catch (RequestFailedException)
         {
             // Azurite is not available; there is nothing to clean up.
         }
@@ -449,6 +450,31 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task UpdateHeartbeat_AfterLeaseWasBroken_ShouldReturnFalse_AndReportNoLeader()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        await GetBlobClient("test-group").GetBlobLeaseClient().BreakAsync(TimeSpan.Zero);
+
+        // Act
+        bool updated = await leader.UpdateHeartbeatAsync("test-group", "participant-1", metadata);
+
+        // Assert: the lost lease is forgotten, so a second heartbeat does not try it again.
+        updated.ShouldBeFalse();
+        (await leader.UpdateHeartbeatAsync("test-group", "participant-1", metadata)).ShouldBeFalse();
+        (await leader.IsLeaderAsync("test-group", "participant-1")).ShouldBeFalse();
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        await leader.ReleaseLeadershipAsync("test-group", "participant-1");
+    }
+
+    [Fact]
     public async Task ReleaseLeadership_WhenCanceled_KeepsTheLeaseSoThatALaterReleaseFreesTheGroup()
     {
         // Arrange
@@ -456,6 +482,8 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
             Assert.Fail("Azurite is not available");
 
         AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        // An infinite lease never expires, so only the second release can free the group.
+        options.LeaseDuration = TimeSpan.FromSeconds(-1);
         using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
         using var challenger = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
         var metadata = new Dictionary<string, string> { { "key", "value" } };
