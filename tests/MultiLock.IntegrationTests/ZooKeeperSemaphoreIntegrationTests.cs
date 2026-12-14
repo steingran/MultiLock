@@ -157,6 +157,61 @@ public class ZooKeeperSemaphoreIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task IsHoldingAsync_InAnotherInstance_ShouldSeeTheHolder()
+    {
+        // Two provider instances stand for two processes, each with its own ZooKeeper session.
+        var options = CreateOptions();
+        await using var holder = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        await using var other = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+
+        (await other.IsHoldingAsync("shared-semaphore", "holder-1")).ShouldBeFalse("the semaphore was never used");
+        (await holder.TryAcquireAsync("shared-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        (await other.IsHoldingAsync("shared-semaphore", "holder-1")).ShouldBeTrue("another instance must see the holder");
+        (await holder.IsHoldingAsync("shared-semaphore", "holder-1")).ShouldBeTrue("the instance that acquired must see the holder");
+        (await other.IsHoldingAsync("shared-semaphore", "holder-2")).ShouldBeFalse();
+
+        await holder.ReleaseAsync("shared-semaphore", "holder-1");
+
+        (await other.IsHoldingAsync("shared-semaphore", "holder-1")).ShouldBeFalse("the holder released its slot");
+        (await holder.IsHoldingAsync("shared-semaphore", "holder-1")).ShouldBeFalse("the holder released its slot");
+    }
+
+    [Fact]
+    public async Task IsHoldingAsync_ShouldMatchTheWholeHolderId()
+    {
+        // Node names start with the holder ID, and IDs can contain hyphens: "holder" must not match "holder-1".
+        var options = CreateOptions();
+        await using var holder = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        await using var other = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+
+        (await holder.TryAcquireAsync("prefix-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        (await other.IsHoldingAsync("prefix-semaphore", "holder")).ShouldBeFalse();
+        (await other.IsHoldingAsync("prefix-semaphore", "holder-10")).ShouldBeFalse();
+        (await other.IsHoldingAsync("prefix-semaphore", "holder-1")).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task IsHoldingAsync_AfterTheHolderSessionEnds_ShouldReturnFalse()
+    {
+        var options = CreateOptions();
+        await using var other = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        var holder = new ZooKeeperSemaphoreProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string>();
+
+        (await holder.TryAcquireAsync("session-semaphore", "holder-1", 2, metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        (await other.IsHoldingAsync("session-semaphore", "holder-1")).ShouldBeTrue();
+
+        // Disposing closes the session, and ZooKeeper removes the ephemeral holder node.
+        await holder.DisposeAsync();
+
+        (await other.IsHoldingAsync("session-semaphore", "holder-1")).ShouldBeFalse("the session of the holder ended");
+    }
+
+    [Fact]
     public async Task TryAcquireWithFencingTokenAsync_ShouldIssueIncreasingTokens()
     {
         // Two provider instances stand for two processes, each with its own ZooKeeper session.
