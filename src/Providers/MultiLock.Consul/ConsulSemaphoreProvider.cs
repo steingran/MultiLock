@@ -30,7 +30,7 @@ namespace MultiLock.Consul;
 /// Until a caller that lost the race has deleted its key, <see cref="GetCurrentCountAsync"/>,
 /// <see cref="GetHoldersAsync"/> and <see cref="IsHoldingAsync"/> include that key, so for a short
 /// time they can report more than <c>maxCount</c> holders. These methods are not given
-/// <c>maxCount</c>, so they cannot leave out the keys that lost.
+/// <c>maxCount</c> and do not rank the keys, so they report every key that exists.
 /// </para>
 /// <para>
 /// The fencing token of a slot is the Raft index of the write that acquired the holder key (the
