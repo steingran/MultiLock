@@ -35,18 +35,6 @@ public class ConsulIntegrationTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        // Remove the keys that this test wrote. A released key keeps its value, because the sessions release
-        // the lock rather than delete the key.
-        try
-        {
-            using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
-            await consulClient.KV.DeleteTree(keyPrefix);
-        }
-        catch (Exception)
-        {
-            // Consul is not available; there is nothing to clean up.
-        }
-
         if (host1 != null)
         {
             await host1.StopAsync();
@@ -57,6 +45,18 @@ public class ConsulIntegrationTests : IAsyncLifetime
         {
             await host2.StopAsync();
             host2.Dispose();
+        }
+
+        // Remove the keys that this test wrote. A released key keeps its value, because the sessions release
+        // the lock rather than delete the key.
+        try
+        {
+            using var consulClient = new global::Consul.ConsulClient(config => config.Address = new Uri("http://localhost:8500"));
+            await consulClient.KV.DeleteTree(keyPrefix);
+        }
+        catch (Exception)
+        {
+            // Consul is not available; there is nothing to clean up.
         }
     }
 
@@ -580,6 +580,11 @@ public class ConsulIntegrationTests : IAsyncLifetime
         acquired.ShouldBeTrue("attempts by another participant must not renew the session of the leader");
         (await provider.IsLeaderAsync("abandoned-group", "participant-2")).ShouldBeTrue();
         (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-1", metadata)).ShouldBeFalse();
+        (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-2", metadata)).ShouldBeTrue();
+
+        // A release by the former leader must not end the leadership of participant-2.
+        await provider.ReleaseLeadershipAsync("abandoned-group", "participant-1");
+        (await provider.IsLeaderAsync("abandoned-group", "participant-2")).ShouldBeTrue();
         (await provider.UpdateHeartbeatAsync("abandoned-group", "participant-2", metadata)).ShouldBeTrue();
 
         // Cleanup

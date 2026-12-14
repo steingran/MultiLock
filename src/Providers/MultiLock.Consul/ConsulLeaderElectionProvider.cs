@@ -173,12 +173,16 @@ public sealed class ConsulLeaderElectionProvider : ILeaderElectionProvider, IAsy
             ActiveSession? session;
             lock (sessionLock)
             {
-                if (!activeSessions.Remove(electionGroup, out session))
+                // Only the participant that holds the session may release it; a release by another participant
+                // of the group must not end the leadership of the current leader.
+                if (!activeSessions.TryGetValue(electionGroup, out session) || session.ParticipantId != participantId)
                 {
                     logger.LogWarning("No active session found for participant {ParticipantId} in group {ElectionGroup}",
                         participantId, electionGroup);
                     return;
                 }
+
+                activeSessions.Remove(electionGroup);
             }
 
             // Destroy the session, which will automatically release any locks
