@@ -9,7 +9,8 @@ namespace MultiLock.Redis;
 
 /// <summary>
 /// Redis implementation of the leader election provider.
-/// Uses Redis SET with EX and NX options for atomic leader election.
+/// Stores the leader in one key with an expiry, and changes it only in Lua scripts, so that each
+/// operation is atomic.
 /// </summary>
 public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyncDisposable
 {
@@ -88,13 +89,42 @@ public sealed class RedisLeaderElectionProvider : ILeaderElectionProvider, IAsyn
             };
 
             string json = JsonSerializer.Serialize(leaderData);
+            long leaseMs = (long)options.LeaseDuration.TotalMilliseconds;
 
-            // Use SET with NX (only if not exists) and an expiry of LeaseDuration for atomic operation
-            bool acquired = await database.StringSetAsync(key, json, options.LeaseDuration, When.NotExists);
+            // Atomically acquire the key, or renew it when the caller already leads:
+            // - When the key does not exist, set it with an expiry of LeaseDuration (as SET NX did) and return 1.
+            // - When the key holds the caller's participant ID, replace the value (new LeadershipAcquiredAt,
+            //   LastHeartbeat and metadata), reset the expiry and return 2.
+            // - Otherwise return 0 and change nothing. A value that is not leader data (for example a value
+            //   that another program wrote) is never overwritten, as with SET NX.
+            const string script = @"
+                local current = redis.call('GET', KEYS[1])
+                if not current then
+                    redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+                    return 1
+                end
+                local ok, data = pcall(cjson.decode, current)
+                if ok and type(data) == 'table' and data.LeaderId == ARGV[1] then
+                    redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+                    return 2
+                end
+                return 0";
 
-            if (acquired)
+            RedisResult result = await database.ScriptEvaluateAsync(script,
+                [key],
+                [participantId, json, leaseMs]);
+
+            int outcome = (int)result;
+            bool acquired = outcome != 0;
+
+            if (outcome == 1)
             {
                 logger.LogInformation("Successfully acquired leadership for participant {ParticipantId} in group {ElectionGroup}",
+                    participantId, electionGroup);
+            }
+            else if (outcome == 2)
+            {
+                logger.LogDebug("Renewed leadership for participant {ParticipantId} in group {ElectionGroup}",
                     participantId, electionGroup);
             }
             else
