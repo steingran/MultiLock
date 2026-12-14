@@ -18,10 +18,14 @@ namespace MultiLock.Consul;
 /// the acquire and a strongly consistent post-check. The caller keeps the slot only if its key is
 /// among the first <c>maxCount</c> keys of the semaphore by <c>CreateIndex</c>; otherwise it rolls
 /// back (destroys the session, which deletes the key). This never grants more than <c>maxCount</c>
-/// slots under consistent reads, and when many callers race for a free semaphore, the caller with
-/// the oldest key keeps its slot. Callers that roll back retry on their normal acquisition interval.
+/// slots under consistent reads. Contention alone cannot make every caller roll back: when many
+/// callers race for a free semaphore, the caller with the oldest key keeps its slot, unless that
+/// caller fails for another reason (for example, it is canceled or its session becomes invalid).
+/// Callers that roll back retry on their normal acquisition interval.
 /// All count reads use <see cref="ConsistencyMode.Consistent"/>; correctness depends on that
-/// consistency guarantee.
+/// consistency guarantee, on a token that can read every key under the semaphore prefix (Consul
+/// leaves out the keys that an ACL token cannot read), and on all callers of one semaphore using
+/// the same <c>maxCount</c> (each caller checks only its own <c>maxCount</c>).
 /// <para>
 /// Until a caller that lost the race has deleted its key, <see cref="GetCurrentCountAsync"/>,
 /// <see cref="GetHoldersAsync"/> and <see cref="IsHoldingAsync"/> include that key, so for a short
@@ -227,9 +231,9 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
                 // Post-acquisition check: multiple callers may have passed the pre-check at the same
                 // time and written their keys. Each caller keeps its slot only if its key is among
                 // the first maxCount keys by CreateIndex; the others roll back by destroying their
-                // session, which deletes their holder key (SessionBehavior.Delete). The oldest
-                // contender therefore always keeps a slot, so a burst of contenders cannot all roll
-                // back. The same strongly consistent listing gives the fencing token: the
+                // session, which deletes their holder key (SessionBehavior.Delete). Contention alone
+                // therefore cannot make a burst of contenders for a free semaphore all roll back:
+                // the oldest contender keeps its slot. The same strongly consistent listing gives the fencing token: the
                 // ModifyIndex of our key is the Raft index of the acquire above, because no other
                 // write has changed the key since (the first heartbeat comes after this method returns).
                 var queryOptions = new QueryOptions { Consistency = ConsistencyMode.Consistent };
@@ -569,7 +573,8 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
     /// </summary>
     /// <returns>
     /// <c>true</c> if the holder key still exists (and the heartbeat was refreshed);
-    /// <c>false</c> if the key no longer exists, meaning the slot has been lost.
+    /// <c>false</c> if the key no longer exists or is not locked by <paramref name="sessionId"/>, meaning the
+    /// slot has been lost.
     /// </returns>
     private async Task<bool> UpdateHolderKeyAsync(
         string semaphoreName,
@@ -583,6 +588,17 @@ public sealed class ConsulSemaphoreProvider : IFencingTokenSemaphoreProvider, IA
 
         if (getResult.Response?.Value == null)
             return false;
+
+        // The key can exist without belonging to this session: it was deleted and then written again by another
+        // session or without a session. Such a key is not our slot, and it is in a different place in the order
+        // of the keys, so the slot is lost.
+        if (getResult.Response.Session != sessionId)
+        {
+            logger.LogWarning(
+                "Holder key {HolderKey} in semaphore {SemaphoreName} is not locked by session {SessionId}; treating the slot as lost",
+                holderKey, semaphoreName, sessionId);
+            return false;
+        }
 
         HolderData? existingData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(getResult.Response.Value));
         if (existingData == null)
