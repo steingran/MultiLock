@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using MultiLock.Tests;
 using MultiLock.ZooKeeper;
 using Shouldly;
@@ -545,6 +546,144 @@ public class ZooKeeperIntegrationTests : IAsyncLifetime
         // Cleanup
         await provider.ReleaseLeadershipAsync("test-group", "participant-1");
     }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WhenTheLeaderAcquiresAgain_SetsLeadershipAcquiredAtToTheRenewal()
+    {
+        // Arrange
+        if (!await IsZooKeeperAvailableAsync())
+            Assert.Fail("ZooKeeper is not available");
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        await using var provider = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        const string group = "renewal-group";
+
+        (await provider.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string> { { "term", "1" } }, TimeSpan.FromMinutes(5)))
+            .ShouldBeTrue();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        DateTimeOffset renewedAt = clock.GetUtcNow();
+
+        // Act
+        bool renewed = await provider.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string> { { "term", "2" } }, TimeSpan.FromMinutes(5));
+
+        // Assert
+        renewed.ShouldBeTrue();
+        LeaderInfo current = (await provider.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        current.LeaderId.ShouldBe("participant-1");
+        current.LeadershipAcquiredAt.ShouldBe(renewedAt);
+        current.LastHeartbeat.ShouldBe(renewedAt);
+        current.Metadata["term"].ShouldBe("2");
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync(group, "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WhenFollowerBecomesLeader_SetsLeadershipAcquiredAtToTheTakeover()
+    {
+        // Arrange
+        if (!await IsZooKeeperAvailableAsync())
+            Assert.Fail("ZooKeeper is not available");
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        await using var leader = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        await using var follower = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        const string group = "takeover-group";
+
+        (await leader.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeTrue();
+
+        // The follower creates its election node now, behind the leader's node.
+        (await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "term", "1" } }, TimeSpan.FromMinutes(5)))
+            .ShouldBeFalse();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        DateTimeOffset takeoverAt = clock.GetUtcNow();
+
+        await leader.ReleaseLeadershipAsync(group, "participant-1");
+
+        // Act - the follower acquires again, with its existing node, which is now the lowest
+        bool acquired = await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "term", "2" } }, TimeSpan.FromMinutes(5));
+
+        // Assert - the term starts at the takeover, not when the follower's node was created
+        acquired.ShouldBeTrue();
+        LeaderInfo current = (await leader.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        current.LeaderId.ShouldBe("participant-2");
+        current.LeadershipAcquiredAt.ShouldBe(takeoverAt);
+        current.Metadata["term"].ShouldBe("2");
+
+        // Cleanup
+        await follower.ReleaseLeadershipAsync(group, "participant-2");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WhenFollowerAcquiresAgain_DoesNotChangeTheLeaderInfo()
+    {
+        // Arrange
+        if (!await IsZooKeeperAvailableAsync())
+            Assert.Fail("ZooKeeper is not available");
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        await using var leader = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        await using var follower = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        const string group = "follower-group";
+        DateTimeOffset acquiredAt = clock.GetUtcNow();
+
+        (await leader.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string> { { "owner", "leader" } }, TimeSpan.FromMinutes(5)))
+            .ShouldBeTrue();
+        (await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string>(), TimeSpan.FromMinutes(5))).ShouldBeFalse();
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        // Act - the follower acquires again, with its existing node, which is not the lowest
+        bool acquired = await follower.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "follower" } }, TimeSpan.FromMinutes(5));
+
+        // Assert
+        acquired.ShouldBeFalse();
+        LeaderInfo current = (await follower.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        current.LeaderId.ShouldBe("participant-1");
+        current.LeadershipAcquiredAt.ShouldBe(acquiredAt);
+        current.Metadata["owner"].ShouldBe("leader");
+
+        // Cleanup
+        await follower.ReleaseLeadershipAsync(group, "participant-2");
+        await leader.ReleaseLeadershipAsync(group, "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WithAnotherParticipantIdOnTheSameProvider_DoesNotChangeTheLeaderData()
+    {
+        // Arrange - the provider tracks one election node per group, so a second participant ID on the
+        // same provider instance finds the node of the first participant.
+        if (!await IsZooKeeperAvailableAsync())
+            Assert.Fail("ZooKeeper is not available");
+
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        await using var provider = new ZooKeeperLeaderElectionProvider(Options.Create(CreateOptions()), logger, clock);
+        const string group = "shared-provider-group";
+        DateTimeOffset acquiredAt = clock.GetUtcNow();
+
+        (await provider.TryAcquireLeadershipAsync(group, "participant-1", new Dictionary<string, string> { { "owner", "participant-1" } }, TimeSpan.FromMinutes(5)))
+            .ShouldBeTrue();
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        // Act
+        await provider.TryAcquireLeadershipAsync(group, "participant-2", new Dictionary<string, string> { { "owner", "participant-2" } }, TimeSpan.FromMinutes(5));
+
+        // Assert - the data of the first participant's node is not rewritten for the second participant
+        LeaderInfo current = (await provider.GetCurrentLeaderAsync(group)).ShouldNotBeNull();
+        current.LeaderId.ShouldBe("participant-1");
+        current.LeadershipAcquiredAt.ShouldBe(acquiredAt);
+        current.Metadata["owner"].ShouldBe("participant-1");
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync(group, "participant-1");
+    }
+
+    private ZooKeeperLeaderElectionOptions CreateOptions() => new()
+    {
+        ConnectionString = connectionString,
+        RootPath = rootPath,
+        SessionTimeout = TimeSpan.FromSeconds(30),
+        ConnectionTimeout = TimeSpan.FromSeconds(10)
+    };
 
     [Fact]
     public async Task GetCurrentLeader_WhenNoLeader_ShouldReturnNull()

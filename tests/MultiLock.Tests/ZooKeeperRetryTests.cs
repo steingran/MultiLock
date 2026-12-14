@@ -192,6 +192,139 @@ public class ZooKeeperRetryTests
         creates.ShouldBe(3);
     }
 
+    [Fact]
+    public async Task UpdateData_WritesTheNewDataWithTheVersionThatWasRead()
+    {
+        byte[]? written = null;
+        int writtenVersion = -1;
+
+        ZooKeeperDataUpdate result = await CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, 7)),
+            data => [data[0], 2],
+            (data, version) =>
+            {
+                written = data;
+                writtenVersion = version;
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        result.ShouldBe(ZooKeeperDataUpdate.Updated);
+        written.ShouldBe(new byte[] { 1, 2 });
+        writtenVersion.ShouldBe(7);
+    }
+
+    [Fact]
+    public async Task UpdateData_WhenTheUpdateReturnsNull_DoesNotWrite()
+    {
+        int writes = 0;
+
+        ZooKeeperDataUpdate result = await CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, 0)),
+            _ => null,
+            (_, _) =>
+            {
+                writes++;
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        result.ShouldBe(ZooKeeperDataUpdate.Skipped);
+        writes.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task UpdateData_WhenTheReadFindsNoNode_ReturnsNoNode()
+    {
+        ZooKeeperDataUpdate result = await CreateRetry().UpdateDataAsync(
+            () => Task.FromException<(byte[], int)>(new KeeperException.NoNodeException("/root/group/node")),
+            data => data,
+            (_, _) => Task.CompletedTask,
+            CancellationToken.None);
+
+        result.ShouldBe(ZooKeeperDataUpdate.NoNode);
+    }
+
+    [Fact]
+    public async Task UpdateData_WhenTheNodeIsDeletedBeforeTheWrite_ReturnsNoNode()
+    {
+        ZooKeeperDataUpdate result = await CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, 0)),
+            data => data,
+            (_, _) => Task.FromException(new KeeperException.NoNodeException("/root/group/node")),
+            CancellationToken.None);
+
+        result.ShouldBe(ZooKeeperDataUpdate.NoNode);
+    }
+
+    [Fact]
+    public async Task UpdateData_AfterAConnectionLossOnTheWrite_ReadsAgainAndWritesWithTheNewVersion()
+    {
+        // The lost write was applied, so the node has a new version. A retry of only the write would
+        // fail on the version.
+        int version = 3;
+        var writtenVersions = new List<int>();
+
+        ZooKeeperDataUpdate result = await CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, version)),
+            data => data,
+            (_, writeVersion) =>
+            {
+                writtenVersions.Add(writeVersion);
+                if (writtenVersions.Count == 1)
+                {
+                    version++;
+                    return Task.FromException(new KeeperException.ConnectionLossException());
+                }
+
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        result.ShouldBe(ZooKeeperDataUpdate.Updated);
+        writtenVersions.ShouldBe([3, 4]);
+    }
+
+    [Fact]
+    public async Task UpdateData_AfterAVersionConflict_ReadsAgainAndWritesWithTheNewVersion()
+    {
+        int reads = 0;
+        var writtenVersions = new List<int>();
+
+        ZooKeeperDataUpdate result = await CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, reads++)),
+            data => data,
+            (_, version) =>
+            {
+                writtenVersions.Add(version);
+                return version == 0
+                    ? Task.FromException(new KeeperException.BadVersionException("/root/group/node"))
+                    : Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        result.ShouldBe(ZooKeeperDataUpdate.Updated);
+        writtenVersions.ShouldBe([0, 1]);
+    }
+
+    [Fact]
+    public async Task UpdateData_WhenTheVersionKeepsChanging_ThrowsAfterMaxVersionConflicts()
+    {
+        int writes = 0;
+
+        await Should.ThrowAsync<KeeperException.BadVersionException>(() => CreateRetry().UpdateDataAsync(
+            () => Task.FromResult((new byte[] { 1 }, 0)),
+            data => data,
+            (_, _) =>
+            {
+                writes++;
+                return Task.FromException(new KeeperException.BadVersionException("/root/group/node"));
+            },
+            CancellationToken.None));
+
+        writes.ShouldBe(ZooKeeperRetry.MaxVersionConflicts + 1);
+    }
+
     [Theory]
     [InlineData(1000, 0, 1000)]
     [InlineData(1000, 1, 2000)]
