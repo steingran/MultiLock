@@ -405,6 +405,32 @@ public class SemaphoreServiceTests : IAsyncLifetime
         // A GetStatusChangesAsync consumer blocks on its own subscriber channel; StopAsync must
         // complete it so the enumeration ends rather than hanging until disposal.
         service = CreateService("stop-semaphore", 1);
+        var subscriberRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task enumerationTask = Task.Run(async () =>
+        {
+            await foreach (SemaphoreChangedEventArgs _ in service.GetStatusChangesAsyncCore(CancellationToken.None, subscriberRegistered))
+            {
+                // drain
+            }
+        });
+
+        // Wait until the enumerator has registered its subscriber channel, so that StopAsync
+        // completes an active enumeration (a fixed delay is not enough on a loaded machine).
+        await subscriberRegistered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await service.StopAsync();
+
+        // Completes promptly once StopAsync completes the subscriber channel.
+        await enumerationTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task GetStatusChangesAsync_AfterStopAsync_ShouldCompleteImmediately()
+    {
+        // No event is broadcast after StopAsync, so an enumeration that starts after it must end
+        // at once instead of waiting forever.
+        service = CreateService("stop-semaphore-late", 1);
+        await service.StopAsync();
 
         Task enumerationTask = Task.Run(async () =>
         {
@@ -414,10 +440,6 @@ public class SemaphoreServiceTests : IAsyncLifetime
             }
         });
 
-        await Task.Delay(100); // let the enumerator register its subscriber channel
-        await service.StopAsync();
-
-        // Completes promptly once StopAsync completes the subscriber channel.
         await enumerationTask.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
