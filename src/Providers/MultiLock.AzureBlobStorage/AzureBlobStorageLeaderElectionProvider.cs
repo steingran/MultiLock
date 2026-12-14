@@ -156,11 +156,25 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
                 }
             }
 
-            BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
-            BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient(leaseId);
+            try
+            {
+                BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
+                BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient(leaseId);
 
-            await ClearLeaderDataAsync(blobClient, leaseId, electionGroup, participantId, cancellationToken);
-            await leaseClient.ReleaseAsync(cancellationToken: cancellationToken);
+                await ClearLeaderDataAsync(blobClient, leaseId, electionGroup, participantId, cancellationToken);
+                await leaseClient.ReleaseAsync(cancellationToken: cancellationToken);
+            }
+            catch (Exception ex) when (ex is not RequestFailedException { Status: 409 })
+            {
+                // The release was canceled or failed, so the lease can still be held. Keep its ID,
+                // so that a later release can try again instead of leaving the lease until it expires.
+                lock (leaseLock)
+                {
+                    activeLeases.TryAdd(electionGroup, leaseId);
+                }
+
+                throw;
+            }
 
             logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
@@ -271,6 +285,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
 
             // The content stays in the blob after the lease is released or expires, so the
             // content alone does not tell if there is a leader. Only a held lease does.
+            // A release clears the content, but an expiry does not: a participant that has just
+            // acquired the lease after an expiry is shown with the old content until it writes its own.
             if (!IsLeaseHeld(response.Value.Details.LeaseState))
                 return null;
 

@@ -13,6 +13,7 @@ using Xunit;
 namespace MultiLock.IntegrationTests;
 
 [Collection("AzureBlobStorage")]
+[Trait("Category", "Integration")]
 public class AzureBlobStorageIntegrationTests : IAsyncLifetime
 {
     private const string connectionString = "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;";
@@ -49,6 +50,15 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
         {
             await host2.StopAsync();
             host2.Dispose();
+        }
+
+        try
+        {
+            await new BlobServiceClient(connectionString).GetBlobContainerClient(containerName).DeleteIfExistsAsync();
+        }
+        catch (Exception)
+        {
+            // Azurite is not available; there is nothing to clean up.
         }
     }
 
@@ -436,6 +446,34 @@ public class AzureBlobStorageIntegrationTests : IAsyncLifetime
         (await GetBlobClient("test-group").GetPropertiesAsync()).Value.LeaseState.ShouldBe(LeaseState.Leased);
         await otherLease.ReleaseAsync();
         (await leader.GetCurrentLeaderAsync("test-group")).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task ReleaseLeadership_WhenCanceled_KeepsTheLeaseSoThatALaterReleaseFreesTheGroup()
+    {
+        // Arrange
+        if (!await IsAzuriteAvailableAsync())
+            Assert.Fail("Azurite is not available");
+
+        AzureBlobStorageLeaderElectionOptions options = CreateOptions();
+        using var leader = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        using var challenger = new AzureBlobStorageLeaderElectionProvider(Options.Create(options), logger);
+        var metadata = new Dictionary<string, string> { { "key", "value" } };
+
+        (await leader.TryAcquireLeadershipAsync("test-group", "participant-1", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Act
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            leader.ReleaseLeadershipAsync("test-group", "participant-1", canceled.Token));
+
+        // Assert: the canceled release did not release the lease, and a later release does.
+        (await challenger.IsLeaderAsync("test-group", "participant-1")).ShouldBeTrue();
+        await leader.ReleaseLeadershipAsync("test-group", "participant-1");
+        (await challenger.GetCurrentLeaderAsync("test-group")).ShouldBeNull();
+        (await challenger.TryAcquireLeadershipAsync("test-group", "participant-2", metadata, TimeSpan.FromMinutes(5))).ShouldBeTrue();
+        await challenger.ReleaseLeadershipAsync("test-group", "participant-2");
     }
 
     // Integration test pattern for leader election:
