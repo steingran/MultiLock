@@ -32,9 +32,28 @@ jobs:
     - name: Build solution
       run: dotnet build --configuration Release --no-restore
 
-    - name: Start Docker Compose services and wait for health
-      run: docker compose up -d --wait
+    # Pull the images in a step of their own, so a slow or hung download fails here, with a clear
+    # message, and not hours later at the job limit. A pull usually takes under a minute. Each
+    # attempt may take 12 minutes, and a failed attempt is retried once; layers that finished
+    # downloading are kept, so the retry continues where the first attempt stopped.
+    - name: Pull Docker Compose images
+      run: |
+        for attempt in 1 2; do
+          if timeout 12m docker compose pull --quiet; then
+            exit 0
+          fi
+          echo "::warning::docker compose pull failed or timed out (attempt $attempt of 2)"
+        done
+        echo "::error::Could not pull the Docker Compose images in two attempts of 12 minutes each"
+        exit 1
       working-directory: ./tests
+      timeout-minutes: 26
+
+    # The images are already pulled, so this only starts the containers and waits for the health checks.
+    - name: Start Docker Compose services and wait for health
+      run: docker compose up -d --wait --wait-timeout 300
+      working-directory: ./tests
+      timeout-minutes: 6
 
     # The conformance tests start their own containers and run in the conformance job.
     - name: Run tests
