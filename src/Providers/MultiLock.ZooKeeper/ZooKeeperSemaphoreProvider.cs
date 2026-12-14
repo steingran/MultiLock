@@ -370,32 +370,18 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         try
         {
             string semaphorePath = GetSemaphorePath(semaphoreName);
-            ChildrenResult children = await retry.ExecuteAsync(() => zooKeeper!.getChildrenAsync(semaphorePath), cancellationToken);
-            var holders = new List<SemaphoreHolder>();
-
-            foreach (string child in children.Children)
+            IReadOnlyList<HolderNode> nodes = await ReadHolderNodesAsync(semaphorePath, cancellationToken);
+            var holders = new List<SemaphoreHolder>(nodes.Count);
+            foreach (HolderNode node in nodes)
             {
-                string childPath = $"{semaphorePath}/{child}";
-                try
+                holders.Add(new SemaphoreHolder(
+                    node.Data.HolderId,
+                    node.Data.AcquiredAt,
+                    node.Data.LastHeartbeat,
+                    node.Data.Metadata)
                 {
-                    DataResult? result = await retry.ExecuteAsync(() => zooKeeper!.getDataAsync(childPath), cancellationToken);
-                    HolderData? holderData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(result.Data));
-                    if (holderData != null)
-                    {
-                        holders.Add(new SemaphoreHolder(
-                            holderData.HolderId,
-                            holderData.AcquiredAt,
-                            holderData.LastHeartbeat,
-                            holderData.Metadata)
-                        {
-                            FencingToken = result.Stat.getCzxid()
-                        });
-                    }
-                }
-                catch (KeeperException.NoNodeException)
-                {
-                    // Node was deleted between listing and reading, skip
-                }
+                    FencingToken = node.Czxid
+                });
             }
 
             return holders;
@@ -430,19 +416,38 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
         ParameterValidation.ValidateHolderId(holderId);
         await EnsureInitializedAsync(cancellationToken);
 
+        // A node that this instance created and that still exists is a holder in the store too, so
+        // the answer of the fast path is the same as the answer of the store.
+        string? nodePath = GetExistingNode(semaphoreName, holderId);
         try
         {
-            string? nodePath = GetExistingNode(semaphoreName, holderId);
-            if (nodePath == null)
-                return false;
+            if (nodePath != null)
+            {
+                Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(nodePath), cancellationToken);
+                if (stat != null)
+                    return true;
+            }
 
-            Stat? stat = await retry.ExecuteAsync(() => zooKeeper!.existsAsync(nodePath), cancellationToken);
-            return stat != null;
+            // Look in the store, so that every instance gives the same answer, also for a holder that
+            // another process or another provider instance created. A holder is a child node of the
+            // semaphore, the same rule that GetHoldersAsync and GetCurrentCountAsync use.
+            string semaphorePath = GetSemaphorePath(semaphoreName);
+            IReadOnlyList<HolderNode> nodes = await ReadHolderNodesAsync(semaphorePath, cancellationToken);
+            return nodes.Any(node => node.Data.HolderId == holderId);
+        }
+        catch (KeeperException.NoNodeException)
+        {
+            // The semaphore has no parent node, so it has no holders.
+            return false;
         }
         catch (KeeperException.SessionExpiredException ex)
         {
             HandleSessionExpired(ex, "checking holding status", holderId, semaphoreName);
-            return false;
+            // The session of this instance ended, so a node that this instance created is gone: the
+            // holder does not hold a slot. This instance cannot tell about a holder of another session.
+            if (nodePath != null)
+                return false;
+            throw new SemaphoreProviderException("ZooKeeper session expired", ex);
         }
         catch (Exception ex) when (ex is not (SemaphoreException or OperationCanceledException))
         {
@@ -849,6 +854,47 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
             async parent => (await zooKeeper!.getChildrenAsync(parent)).Children);
     }
 
+    // Reads the holder nodes of a semaphore: every child node of the semaphore parent. Throws
+    // NoNodeException when the parent does not exist.
+    private Task<IReadOnlyList<HolderNode>> ReadHolderNodesAsync(string semaphorePath, CancellationToken cancellationToken) =>
+        ReadHolderNodesAsync(
+            semaphorePath,
+            path => retry.ExecuteAsync(async () => (await zooKeeper!.getChildrenAsync(path)).Children, cancellationToken),
+            async path =>
+            {
+                DataResult result = await retry.ExecuteAsync(() => zooKeeper!.getDataAsync(path), cancellationToken);
+                return (result.Data, result.Stat);
+            });
+
+    // Lists the children of the semaphore parent and reads the data of each. A node that is deleted
+    // between the list and the read (the holder released, or its session ended) is not a holder.
+    internal static async Task<IReadOnlyList<HolderNode>> ReadHolderNodesAsync(
+        string semaphorePath,
+        Func<string, Task<List<string>>> getChildren,
+        Func<string, Task<(byte[] Data, Stat Stat)>> getData)
+    {
+        List<string> children = await getChildren(semaphorePath).ConfigureAwait(false);
+        var nodes = new List<HolderNode>(children.Count);
+        foreach (string child in children)
+        {
+            (byte[] Data, Stat Stat) result;
+            try
+            {
+                result = await getData($"{semaphorePath}/{child}").ConfigureAwait(false);
+            }
+            catch (KeeperException.NoNodeException)
+            {
+                continue;
+            }
+
+            HolderData? holderData = JsonSerializer.Deserialize<HolderData>(Encoding.UTF8.GetString(result.Data));
+            if (holderData != null)
+                nodes.Add(new HolderNode(holderData, result.Stat.getCzxid()));
+        }
+
+        return nodes;
+    }
+
     private string GetSemaphorePath(string semaphoreName)
     {
         return $"{options.RootPath}/{semaphoreName}";
@@ -906,9 +952,14 @@ public sealed class ZooKeeperSemaphoreProvider : Watcher, IFencingTokenSemaphore
     }
 
     /// <summary>
+    /// A holder node of a semaphore: the holder data and the <c>czxid</c> of the node.
+    /// </summary>
+    internal sealed record HolderNode(HolderData Data, long Czxid);
+
+    /// <summary>
     /// Internal class to represent holder data stored in ZooKeeper.
     /// </summary>
-    private sealed class HolderData
+    internal sealed class HolderData
     {
         public string HolderId { get; init; } = string.Empty;
         public DateTimeOffset AcquiredAt { get; init; }

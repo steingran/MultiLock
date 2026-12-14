@@ -57,12 +57,6 @@ public sealed class ZooKeeperLeaderElectionConformanceTests(ZooKeeperBackend bac
 [Collection(ZooKeeperBackend.Collection)]
 public sealed class ZooKeeperSemaphoreConformanceTests(ZooKeeperBackend backend) : FencingTokenSemaphoreConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["SEM-03"] = new("IsHoldingAsync looks only at the nodes that this provider instance created, so another process never sees a holder (issue #221)."),
-        ["SEM-06"] = new("Same cause as SEM-03: IsHoldingAsync in another process reports false for a holder (issue #221)."),
-    };
-
     protected override LeaseTiming Timing { get; } = new(ZooKeeperBackend.SessionTimeout, ZooKeeperBackend.SessionTimeout);
 
     protected override IFencingTokenSemaphoreProvider CreateProvider() =>

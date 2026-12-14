@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using MultiLock.ZooKeeper;
 using org.apache.zookeeper;
@@ -173,5 +174,37 @@ public class ZooKeeperSemaphoreParentTests
                 _ => throw new InvalidOperationException("No parent to clean up."),
                 NullLogger.Instance);
         }
+    }
+
+    [Fact]
+    public async Task ReadHolderNodes_SkipsANodeThatIsDeletedBetweenTheListAndTheRead()
+    {
+        var read = new List<string>();
+        IReadOnlyList<ZooKeeperSemaphoreProvider.HolderNode> nodes = await ZooKeeperSemaphoreProvider.ReadHolderNodesAsync(
+            "/root/name",
+            path => Task.FromResult(new List<string> { "holder-1-a-0000000001", "holder-2-b-0000000002", "holder-3-c-0000000003" }),
+            path =>
+            {
+                read.Add(path);
+                if (path.Contains("holder-2-", StringComparison.Ordinal))
+                    return Task.FromException<(byte[], Stat)>(new KeeperException.NoNodeException(path));
+                long czxid = path.EndsWith("1", StringComparison.Ordinal) ? 11 : 13;
+                string holderId = path.Contains("holder-1-", StringComparison.Ordinal) ? "holder-1" : "holder-3";
+                byte[] data = Encoding.UTF8.GetBytes($"{{\"HolderId\":\"{holderId}\"}}");
+                return Task.FromResult((data, new Stat(czxid, 0, 0, 0, 0, 0, 0, 0, data.Length, 0, 0)));
+            });
+
+        read.ShouldBe(["/root/name/holder-1-a-0000000001", "/root/name/holder-2-b-0000000002", "/root/name/holder-3-c-0000000003"]);
+        nodes.Select(node => node.Data.HolderId).ShouldBe(["holder-1", "holder-3"]);
+        nodes.Select(node => node.Czxid).ShouldBe([11L, 13L]);
+    }
+
+    [Fact]
+    public async Task ReadHolderNodes_WhenTheParentIsMissing_Throws()
+    {
+        await Should.ThrowAsync<KeeperException.NoNodeException>(() => ZooKeeperSemaphoreProvider.ReadHolderNodesAsync(
+            "/root/name",
+            path => Task.FromException<List<string>>(new KeeperException.NoNodeException(path)),
+            _ => throw new InvalidOperationException("No child to read.")));
     }
 }
