@@ -29,11 +29,6 @@ public sealed class RedisCollection : ICollectionFixture<RedisBackend>;
 [Collection(RedisBackend.Collection)]
 public sealed class RedisLeaderElectionConformanceTests(RedisBackend backend) : LeaderElectionConformanceTests
 {
-    protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
-    {
-        ["LE-05"] = new("TryAcquireLeadershipAsync uses SET NX, which fails when the key exists, also when the caller is the leader (issue #228)."),
-    };
-
     // Redis expires the leader key after LeaseDuration; the lock timeout of the call is not used.
     private static readonly TimeSpan leaseDuration = TimeSpan.FromSeconds(2);
 

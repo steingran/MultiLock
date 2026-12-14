@@ -125,7 +125,7 @@ A provider that breaks a rule lists it in `KnownDeviations`, with the reason:
 ```csharp
 protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
 {
-    ["LE-05"] = new("TryAcquireLeadershipAsync uses SET NX, which fails when the caller is the leader."),
+    ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader returns false, because the store refuses to lock a key that is already locked."),
 };
 ```
 

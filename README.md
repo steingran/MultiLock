@@ -747,7 +747,7 @@ await foreach (var change in service.GetLeadershipChangesAsync(cancellationToken
 
 #### Redis Provider
 
-- Uses atomic Redis commands (`SET` with `NX` and an expiry)
+- Uses atomic Redis operations: the leader key has an expiry, and Lua scripts acquire, renew and release it
 - Connection multiplexing is handled by StackExchange.Redis
 - No connection pool exhaustion under high concurrency
 

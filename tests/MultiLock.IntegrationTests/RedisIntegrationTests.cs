@@ -529,6 +529,199 @@ public class RedisIntegrationTests : IAsyncLifetime
         schedulerLeader.LeaderId.ShouldBe("participant-1-scheduler");
     }
 
+    [Fact]
+    public async Task TryAcquireLeadership_WhenAlreadyLeader_ShouldRenew()
+    {
+        // Arrange
+        if (!await IsRedisAvailableAsync())
+            Assert.Fail("Redis is not available");
+
+        var options = new RedisLeaderElectionOptions
+        {
+            ConnectionString = "localhost:6379",
+            KeyPrefix = keyPrefix,
+            Database = 0,
+            LeaseDuration = TimeSpan.FromSeconds(45)
+        };
+
+        using var provider = new RedisLeaderElectionProvider(Options.Create(options), logger);
+        await using ConnectionMultiplexer redis = await ConnectionMultiplexer.ConnectAsync("localhost:6379");
+        IDatabase database = redis.GetDatabase();
+        string key = $"{keyPrefix}:renew-group";
+
+        (await provider.TryAcquireLeadershipAsync(
+            "renew-group", "participant-1", new Dictionary<string, string> { { "version", "1" } }, TimeSpan.FromSeconds(10))).ShouldBeTrue();
+        LeaderInfo first = (await provider.GetCurrentLeaderAsync("renew-group")).ShouldNotBeNull();
+
+        // Remove the expiry: the key cannot expire before the second call, so the call must renew
+        // the existing key, and the test can see that the renewal sets the expiry again.
+        (await database.KeyPersistAsync(key)).ShouldBeTrue();
+        await Task.Delay(TimeSpan.FromMilliseconds(50));
+
+        // Act
+        bool renewed = await provider.TryAcquireLeadershipAsync(
+            "renew-group", "participant-1", new Dictionary<string, string> { { "version", "2" } }, TimeSpan.FromSeconds(10));
+
+        // Assert
+        renewed.ShouldBeTrue();
+
+        LeaderInfo second = (await provider.GetCurrentLeaderAsync("renew-group")).ShouldNotBeNull();
+        second.LeaderId.ShouldBe("participant-1");
+        second.LeadershipAcquiredAt.ShouldBeGreaterThan(first.LeadershipAcquiredAt);
+        second.LastHeartbeat.ShouldBeGreaterThan(first.LastHeartbeat);
+        second.Metadata["version"].ShouldBe("2");
+
+        TimeSpan? ttl = await database.KeyTimeToLiveAsync(key);
+        ttl.ShouldNotBeNull();
+        ttl.Value.ShouldBeGreaterThan(TimeSpan.FromSeconds(40));
+
+        // The leader can still send heartbeats after the renewal.
+        (await provider.UpdateHeartbeatAsync("renew-group", "participant-1", second.Metadata)).ShouldBeTrue();
+
+        // Cleanup
+        await provider.ReleaseLeadershipAsync("renew-group", "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WhenAnotherParticipantLeads_ShouldNotChangeTheKey()
+    {
+        // Arrange
+        if (!await IsRedisAvailableAsync())
+            Assert.Fail("Redis is not available");
+
+        var options = new RedisLeaderElectionOptions
+        {
+            ConnectionString = "localhost:6379",
+            KeyPrefix = keyPrefix,
+            Database = 0,
+            LeaseDuration = TimeSpan.FromSeconds(45)
+        };
+
+        using var provider1 = new RedisLeaderElectionProvider(Options.Create(options), logger);
+        using var provider2 = new RedisLeaderElectionProvider(Options.Create(options), logger);
+        await using ConnectionMultiplexer redis = await ConnectionMultiplexer.ConnectAsync("localhost:6379");
+        IDatabase database = redis.GetDatabase();
+        string key = $"{keyPrefix}:contested-group";
+
+        (await provider1.TryAcquireLeadershipAsync(
+            "contested-group", "participant-1", new Dictionary<string, string> { { "owner", "1" } }, TimeSpan.FromSeconds(10))).ShouldBeTrue();
+        (await provider1.TryAcquireLeadershipAsync(
+            "contested-group", "participant-1", new Dictionary<string, string> { { "owner", "1" } }, TimeSpan.FromSeconds(10))).ShouldBeTrue();
+        (await database.KeyExpireAsync(key, TimeSpan.FromSeconds(30))).ShouldBeTrue();
+        RedisValue before = await database.StringGetAsync(key);
+
+        // Act
+        bool acquired = await provider2.TryAcquireLeadershipAsync(
+            "contested-group", "participant-2", new Dictionary<string, string> { { "owner", "2" } }, TimeSpan.FromSeconds(10));
+
+        // Assert
+        acquired.ShouldBeFalse();
+        (await database.StringGetAsync(key)).ShouldBe(before);
+        TimeSpan? ttl = await database.KeyTimeToLiveAsync(key);
+        ttl.ShouldNotBeNull();
+        ttl.Value.ShouldBeLessThanOrEqualTo(TimeSpan.FromSeconds(30));
+        ttl.Value.ShouldBeGreaterThan(TimeSpan.FromSeconds(20));
+        (await provider2.IsLeaderAsync("contested-group", "participant-1")).ShouldBeTrue();
+
+        // Cleanup
+        await provider1.ReleaseLeadershipAsync("contested-group", "participant-1");
+    }
+
+    [Fact]
+    public async Task TryAcquireLeadership_WhenKeyHoldsOtherData_ShouldReturnFalseAndKeepTheValue()
+    {
+        // Arrange
+        if (!await IsRedisAvailableAsync())
+            Assert.Fail("Redis is not available");
+
+        var options = new RedisLeaderElectionOptions
+        {
+            ConnectionString = "localhost:6379",
+            KeyPrefix = keyPrefix,
+            Database = 0
+        };
+
+        using var provider = new RedisLeaderElectionProvider(Options.Create(options), logger);
+        await using ConnectionMultiplexer redis = await ConnectionMultiplexer.ConnectAsync("localhost:6379");
+        IDatabase database = redis.GetDatabase();
+        string key = $"{keyPrefix}:foreign-group";
+
+        try
+        {
+            foreach (string value in new[] { "not json", "42", "null", "[]", "{\"LeaderId\":null}", "{\"LeaderId\":\"someone-else\"}" })
+            {
+                await database.StringSetAsync(key, value, TimeSpan.FromSeconds(30));
+
+                // Act
+                bool acquired = await provider.TryAcquireLeadershipAsync(
+                    "foreign-group", "participant-1", new Dictionary<string, string>(), TimeSpan.FromSeconds(10));
+
+                // Assert
+                acquired.ShouldBeFalse();
+                ((string?)await database.StringGetAsync(key)).ShouldBe(value);
+                await database.KeyDeleteAsync(key);
+            }
+
+            // A key of another Redis type is not overwritten either.
+            await database.HashSetAsync(key, "LeaderId", "participant-1");
+            await database.KeyExpireAsync(key, TimeSpan.FromSeconds(30));
+
+            (await provider.TryAcquireLeadershipAsync(
+                "foreign-group", "participant-1", new Dictionary<string, string>(), TimeSpan.FromSeconds(10))).ShouldBeFalse();
+            (await database.KeyTypeAsync(key)).ShouldBe(RedisType.Hash);
+            ((string?)await database.HashGetAsync(key, "LeaderId")).ShouldBe("participant-1");
+        }
+        finally
+        {
+            await database.KeyDeleteAsync(key);
+        }
+    }
+
+    [Fact]
+    public async Task ServiceTryAcquireLeadership_WhenAlreadyLeader_ShouldStayLeader()
+    {
+        // Arrange
+        if (!await IsRedisAvailableAsync())
+            Assert.Fail("Redis is not available");
+
+        host1 = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddLogging(builder => builder.AddConsole().SetMinimumLevel(LogLevel.Warning));
+                services.AddRedisLeaderElection(
+                    options =>
+                    {
+                        options.ConnectionString = "localhost:6379";
+                        options.KeyPrefix = keyPrefix;
+                    },
+                    options =>
+                    {
+                        options.ElectionGroup = "service-renew-group";
+                        options.ParticipantId = "participant-1";
+                        options.AutoStart = false;
+                    });
+            })
+            .Build();
+        await host1.StartAsync();
+
+        ILeaderElectionService service = host1.Services.GetRequiredService<ILeaderElectionService>();
+        (await service.TryAcquireLeadershipAsync()).ShouldBeTrue();
+        service.IsLeader.ShouldBeTrue();
+
+        // Act
+        bool acquiredAgain = await service.TryAcquireLeadershipAsync();
+
+        // Assert
+        acquiredAgain.ShouldBeTrue();
+        service.IsLeader.ShouldBeTrue();
+        LeaderInfo? leader = await service.GetCurrentLeaderAsync();
+        leader.ShouldNotBeNull();
+        leader.LeaderId.ShouldBe("participant-1");
+
+        // Cleanup
+        await service.ReleaseLeadershipAsync();
+    }
+
     private IHost CreateKeyedHost(string participantId)
     {
         return Host.CreateDefaultBuilder()
