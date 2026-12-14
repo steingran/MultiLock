@@ -81,11 +81,21 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         try
         {
             await EnsureInitializedAsync(cancellationToken);
-            BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
+            BlobClient blobClient = GetBlobClient(electionGroup);
             BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient();
 
-            // Try to acquire lease
-            Response<BlobLease>? leaseResponse = await leaseClient.AcquireAsync(options.LeaseDuration, cancellationToken: cancellationToken);
+            // Try to acquire lease. A lease needs an existing blob: if there is none yet, create it and try again.
+            Response<BlobLease>? leaseResponse;
+            try
+            {
+                leaseResponse = await leaseClient.AcquireAsync(options.LeaseDuration, cancellationToken: cancellationToken);
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                await CreateBlobIfNotExistsAsync(blobClient, cancellationToken);
+                leaseResponse = await leaseClient.AcquireAsync(options.LeaseDuration, cancellationToken: cancellationToken);
+            }
+
             string? leaseId = leaseResponse.Value.LeaseId;
 
             // Update blob content with leader information
@@ -100,7 +110,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             string json = JsonSerializer.Serialize(leaderData);
             byte[] content = Encoding.UTF8.GetBytes(json);
 
-            var conditions = new BlobRequestConditions { LeaseId = leaseId };
+            // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
+            var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
             await blobClient.UploadAsync(
                 new BinaryData(content),
                 new BlobUploadOptions { Conditions = conditions },
@@ -158,13 +169,13 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
 
             try
             {
-                BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
+                BlobClient blobClient = GetBlobClient(electionGroup);
                 BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient(leaseId);
 
                 await ClearLeaderDataAsync(blobClient, leaseId, electionGroup, participantId, cancellationToken);
                 await leaseClient.ReleaseAsync(cancellationToken: cancellationToken);
             }
-            catch (Exception ex) when (ex is not RequestFailedException { Status: 409 })
+            catch (Exception ex) when (ex is not RequestFailedException { Status: 409 or 404 })
             {
                 // The release was canceled or failed, so the lease can still be held. Keep its ID,
                 // so that a later release can try again instead of leaving the lease until it expires.
@@ -179,9 +190,9 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             logger.LogInformation("Released leadership for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
         }
-        catch (RequestFailedException ex) when (ex.Status == 409)
+        catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 404)
         {
-            // Lease already released or expired
+            // Lease already released or expired, or the blob (and so its lease) was deleted
             logger.LogDebug("Lease already released for participant {ParticipantId} in group {ElectionGroup}",
                 participantId, electionGroup);
         }
@@ -217,7 +228,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
                 }
             }
 
-            BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
+            BlobClient blobClient = GetBlobClient(electionGroup);
             BlobLeaseClient? leaseClient = blobClient.GetBlobLeaseClient(leaseId);
 
             // Renew the lease
@@ -236,7 +247,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
             string json = JsonSerializer.Serialize(existingData);
             byte[] content = Encoding.UTF8.GetBytes(json);
 
-            var conditions = new BlobRequestConditions { LeaseId = leaseId };
+            // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
+            var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
             await blobClient.UploadAsync(
                 new BinaryData(content),
                 new BlobUploadOptions { Conditions = conditions },
@@ -247,10 +259,10 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
 
             return true;
         }
-        catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 412)
+        catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 412 || ex.Status == 404)
         {
-            // Lease expired or lost. Remove the lease ID only if it is still the one that this
-            // heartbeat used, so that a newer lease of the group is not forgotten.
+            // Lease expired or lost, or the blob (and so its lease) was deleted. Remove the lease ID only
+            // if it is still the one that this heartbeat used, so that a newer lease of the group is not forgotten.
             lock (leaseLock)
             {
                 if (leaseId != null && activeLeases.TryGetValue(electionGroup, out string? currentLeaseId) && currentLeaseId == leaseId)
@@ -276,11 +288,10 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
 
         try
         {
-            await EnsureInitializedAsync(cancellationToken);
-            BlobClient blobClient = await GetBlobClientAsync(electionGroup, cancellationToken);
-
-            if (!await blobClient.ExistsAsync(cancellationToken))
-                return null;
+            // A read does not create the container or the blob: a group that nobody joined has no blob,
+            // and the download then fails with 404 (BlobNotFound or ContainerNotFound), which means no leader.
+            cancellationToken.ThrowIfCancellationRequested();
+            BlobClient blobClient = GetBlobClient(electionGroup);
 
             // One download returns both the content and the lease state, so the two always match.
             Response<BlobDownloadResult>? response = await blobClient.DownloadContentAsync(cancellationToken: cancellationToken);
@@ -307,6 +318,7 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
         {
+            // No blob or no container: nobody has joined the group.
             return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -415,7 +427,8 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
     {
         try
         {
-            var conditions = new BlobRequestConditions { LeaseId = leaseId };
+            // If-Match: * makes the write fail if the blob was deleted, instead of creating it again.
+            var conditions = new BlobRequestConditions { LeaseId = leaseId, IfMatch = ETag.All };
             await blobClient.UploadAsync(
                 new BinaryData("{}"u8.ToArray()),
                 new BlobUploadOptions { Conditions = conditions },
@@ -430,26 +443,34 @@ public sealed class AzureBlobStorageLeaderElectionProvider : ILeaderElectionProv
         }
     }
 
-    private async Task<BlobClient> GetBlobClientAsync(string electionGroup, CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the client for the blob of an election group. This does not call the service, and so does
+    /// not create the blob.
+    /// </summary>
+    private BlobClient GetBlobClient(string electionGroup) =>
+        blobServiceClient.GetBlobContainerClient(options.ContainerName).GetBlobClient($"{electionGroup}.json");
+
+    /// <summary>
+    /// Creates the blob of an election group with empty content, so that a lease can be acquired on it.
+    /// </summary>
+    /// <remarks>
+    /// The write is conditional (If-None-Match: *), so it never overwrites a blob that exists, for example
+    /// one that a leader holds a lease on. If another participant creates the blob at the same time, the
+    /// write fails with 409 or 412, which is ignored: the blob exists, and the lease can be acquired.
+    /// </remarks>
+    private static async Task CreateBlobIfNotExistsAsync(BlobClient blobClient, CancellationToken cancellationToken)
     {
-        BlobContainerClient? containerClient = blobServiceClient.GetBlobContainerClient(options.ContainerName);
-        string blobName = $"{electionGroup}.json";
-        BlobClient? blobClient = containerClient.GetBlobClient(blobName);
-
-        // Ensure blob exists with empty content if it doesn't exist
-        if (await blobClient.ExistsAsync(cancellationToken)) return blobClient;
-
         try
         {
-            byte[] emptyContent = "{}"u8.ToArray();
-            await blobClient.UploadAsync(new BinaryData(emptyContent), cancellationToken: cancellationToken);
+            await blobClient.UploadAsync(
+                new BinaryData("{}"u8.ToArray()),
+                new BlobUploadOptions { Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All } },
+                cancellationToken);
         }
-        catch (RequestFailedException ex) when (ex.Status == 409)
+        catch (RequestFailedException ex) when (ex.Status == 409 || ex.Status == 412)
         {
-            // Blob was created by another instance, ignore
+            // The blob was created by another participant.
         }
-
-        return blobClient;
     }
 
     /// <summary>
