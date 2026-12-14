@@ -35,9 +35,7 @@ public sealed class AzureBlobStorageLeaderElectionConformanceTests(AzureBlobStor
 {
     protected override IReadOnlyDictionary<string, KnownDeviation> KnownDeviations { get; } = new Dictionary<string, KnownDeviation>
     {
-        ["LE-02"] = new("GetCurrentLeaderAsync creates an empty \"{}\" blob for an unknown group and returns a LeaderInfo with an empty LeaderId instead of null (issue #223)."),
         ["LE-05"] = new("A second TryAcquireLeadershipAsync by the leader tries to acquire the blob lease again, gets 409 and returns false (issue #224)."),
-        ["LE-19"] = new("Canceled calls throw OperationCanceledException, but the last check of the rule fails for the reason of LE-02: GetCurrentLeaderAsync for the unknown group returns a LeaderInfo with an empty LeaderId instead of null (issue #223)."),
     };
 
     // A blob lease lasts between 15 and 60 seconds; the lock timeout of the call is not used.
