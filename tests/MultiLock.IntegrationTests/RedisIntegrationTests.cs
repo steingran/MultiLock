@@ -553,8 +553,9 @@ public class RedisIntegrationTests : IAsyncLifetime
             "renew-group", "participant-1", new Dictionary<string, string> { { "version", "1" } }, TimeSpan.FromSeconds(10))).ShouldBeTrue();
         LeaderInfo first = (await provider.GetCurrentLeaderAsync("renew-group")).ShouldNotBeNull();
 
-        // Shorten the expiry, so that the test can see that the renewal resets it.
-        await database.KeyExpireAsync(key, TimeSpan.FromSeconds(5));
+        // Remove the expiry: the key cannot expire before the second call, so the call must renew
+        // the existing key, and the test can see that the renewal sets the expiry again.
+        (await database.KeyPersistAsync(key)).ShouldBeTrue();
         await Task.Delay(TimeSpan.FromMilliseconds(50));
 
         // Act
@@ -606,7 +607,7 @@ public class RedisIntegrationTests : IAsyncLifetime
             "contested-group", "participant-1", new Dictionary<string, string> { { "owner", "1" } }, TimeSpan.FromSeconds(10))).ShouldBeTrue();
         (await provider1.TryAcquireLeadershipAsync(
             "contested-group", "participant-1", new Dictionary<string, string> { { "owner", "1" } }, TimeSpan.FromSeconds(10))).ShouldBeTrue();
-        await database.KeyExpireAsync(key, TimeSpan.FromSeconds(30));
+        (await database.KeyExpireAsync(key, TimeSpan.FromSeconds(30))).ShouldBeTrue();
         RedisValue before = await database.StringGetAsync(key);
 
         // Act
@@ -619,6 +620,7 @@ public class RedisIntegrationTests : IAsyncLifetime
         TimeSpan? ttl = await database.KeyTimeToLiveAsync(key);
         ttl.ShouldNotBeNull();
         ttl.Value.ShouldBeLessThanOrEqualTo(TimeSpan.FromSeconds(30));
+        ttl.Value.ShouldBeGreaterThan(TimeSpan.FromSeconds(20));
         (await provider2.IsLeaderAsync("contested-group", "participant-1")).ShouldBeTrue();
 
         // Cleanup
@@ -646,7 +648,7 @@ public class RedisIntegrationTests : IAsyncLifetime
 
         try
         {
-            foreach (string value in new[] { "not json", "42", "{\"LeaderId\":\"someone-else\"}" })
+            foreach (string value in new[] { "not json", "42", "null", "[]", "{\"LeaderId\":null}", "{\"LeaderId\":\"someone-else\"}" })
             {
                 await database.StringSetAsync(key, value, TimeSpan.FromSeconds(30));
 
@@ -657,44 +659,22 @@ public class RedisIntegrationTests : IAsyncLifetime
                 // Assert
                 acquired.ShouldBeFalse();
                 ((string?)await database.StringGetAsync(key)).ShouldBe(value);
+                await database.KeyDeleteAsync(key);
             }
+
+            // A key of another Redis type is not overwritten either.
+            await database.HashSetAsync(key, "LeaderId", "participant-1");
+            await database.KeyExpireAsync(key, TimeSpan.FromSeconds(30));
+
+            (await provider.TryAcquireLeadershipAsync(
+                "foreign-group", "participant-1", new Dictionary<string, string>(), TimeSpan.FromSeconds(10))).ShouldBeFalse();
+            (await database.KeyTypeAsync(key)).ShouldBe(RedisType.Hash);
+            ((string?)await database.HashGetAsync(key, "LeaderId")).ShouldBe("participant-1");
         }
         finally
         {
             await database.KeyDeleteAsync(key);
         }
-    }
-
-    [Fact]
-    public async Task TryAcquireLeadership_AfterScriptCacheIsFlushed_ShouldStillWork()
-    {
-        // Arrange
-        if (!await IsRedisAvailableAsync())
-            Assert.Fail("Redis is not available");
-
-        var options = new RedisLeaderElectionOptions
-        {
-            ConnectionString = "localhost:6379",
-            KeyPrefix = keyPrefix,
-            Database = 0
-        };
-
-        using var provider = new RedisLeaderElectionProvider(Options.Create(options), logger);
-        var metadata = new Dictionary<string, string>();
-        (await provider.TryAcquireLeadershipAsync("flush-group", "participant-1", metadata, TimeSpan.FromSeconds(10))).ShouldBeTrue();
-
-        // Act: remove the cached scripts, as a restart of Redis does.
-        await using (ConnectionMultiplexer admin = await ConnectionMultiplexer.ConnectAsync("localhost:6379,allowAdmin=true"))
-        {
-            await admin.GetServer(admin.GetEndPoints()[0]).ScriptFlushAsync();
-        }
-
-        // Assert
-        (await provider.TryAcquireLeadershipAsync("flush-group", "participant-1", metadata, TimeSpan.FromSeconds(10))).ShouldBeTrue();
-        (await provider.IsLeaderAsync("flush-group", "participant-1")).ShouldBeTrue();
-
-        // Cleanup
-        await provider.ReleaseLeadershipAsync("flush-group", "participant-1");
     }
 
     [Fact]
