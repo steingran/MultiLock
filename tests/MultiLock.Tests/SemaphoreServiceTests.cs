@@ -490,6 +490,33 @@ public class SemaphoreServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task WaitForSlotAsync_WithAutoStartTrue_AfterStopAsync_ShouldThrowWithoutAcquiringAgain()
+    {
+        // With AutoStart = true the service holds a slot until StopAsync releases it. A wait after
+        // the stop must fail at once and must not make the service acquire again.
+        var options = new SemaphoreOptions
+        {
+            SemaphoreName = "stop-semaphore-wait-autostart",
+            MaxCount = 1,
+            AutoStart = true,
+            HeartbeatTimeout = TimeSpan.FromMinutes(5)
+        };
+        service = new SemaphoreService(provider, Options.Create(options), loggerFactory.CreateLogger<SemaphoreService>());
+        await service.StartAsync();
+        service.IsHolding.ShouldBeTrue();
+
+        await service.StopAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(() => service.WaitForSlotAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+        await Should.ThrowAsync<ObjectDisposedException>(
+            () => service.WaitForSlotAsync(TimeSpan.FromSeconds(30)).WaitAsync(TimeSpan.FromSeconds(5)));
+
+        service.LeaseLoop.IsRunning.ShouldBeFalse();
+        service.IsHolding.ShouldBeFalse();
+        (await provider.GetCurrentCountAsync("stop-semaphore-wait-autostart", TimeSpan.FromSeconds(30))).ShouldBe(0);
+    }
+
+    [Fact]
     public async Task WaitForSlotAsync_WhenSlotBecomesAvailable_ReturnsOnceAcquired()
     {
         // Arrange: another holder has the only slot, so the wait cannot complete yet.
