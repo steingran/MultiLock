@@ -85,10 +85,11 @@
       ],
     },
     {
-      description: 'Microsoft.Extensions.* and Npgsql majors follow the target frameworks (one version per TFM in Directory.Packages.props). Add a new major by hand together with its new TFM.',
+      description: 'Majors that follow the .NET version are added by hand. Microsoft.Extensions.* and Npgsql have one version per TFM in Directory.Packages.props; add a new major together with its new TFM. Microsoft.SourceLink.GitHub is build-only and shared; move it to a new major when that is wanted.',
       matchPackageNames: [
         '/^Microsoft\\.Extensions\\./',
         'Npgsql',
+        'Microsoft.SourceLink.GitHub',
       ],
       matchUpdateTypes: [
         'major',
